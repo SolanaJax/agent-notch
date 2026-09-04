@@ -194,17 +194,19 @@ public actor SessionScanner {
     /// short while after the last time it was seen doing so. Without the hold, a
     /// single scan taken in the moment between a shell exiting and its output being
     /// written reads as a question and raises a notice for work that never stopped.
+    /// Spelt `.some(true)` rather than `true`: only Swift 6.2 and later read bare
+    /// boolean literals over a `Bool?` as exhaustive, and CI builds on 6.0.
     private func holdRecentlyExecuting(_ session: AgentSession, table: ProcessTable, now: Date, grace: TimeInterval) -> AgentSession {
         switch table.isExecuting(session, home: home) {
-        case true:
+        case .some(true):
             lastExecuting[session.id] = now
             return session
-        case false:
+        case .some(false):
             guard session.state == .waiting, let seen = lastExecuting[session.id], now.timeIntervalSince(seen) < grace else { return session }
             var held = session
             held.state = .working
             return held
-        case nil:
+        case .none:
             // No process could be matched, so the table says nothing either way.
             return session
         }
