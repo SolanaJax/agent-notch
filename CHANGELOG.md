@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+- A `codex exec` run is no longer counted as a terminal session. It is a one-shot headless run, usually started by another agent, with no window or tab to focus, and it reports `thread_source: user` so the subagent filter keeps it. It showed as a second row on a workspace where only the extension session was open. Headless runs now classify as `unknown`, which is off the card unless you turn it on.
+
+- An idle session now leaves the card once it has been silent for `openSessionHorizon` (default 8 hours). Sessions that had ended days earlier were still listed as open, because a finished Codex extension session is indistinguishable from a live one in the process table: its server runs from `/`, so no workspace can be attributed to it. A session that is working, or waiting for you, is still listed however old it is.
+
 ## 1.0.0
 
 First public release.

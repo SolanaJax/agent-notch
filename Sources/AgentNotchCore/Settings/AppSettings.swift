@@ -201,13 +201,17 @@ public struct StateThresholds: Codable, Sendable, Equatable {
     public var settledWindow: TimeInterval = 120
     /// How far back a call may have been issued and still count as open.
     public var pendingCallHorizon: TimeInterval = 3 * 60 * 60
+    /// How long an idle session stays listed as open after its last record. Age is
+    /// the only signal here: the Codex extension's server runs from `/`, so the
+    /// process table can attribute no workspace to it and never reports it gone.
+    public var openSessionHorizon: TimeInterval = 8 * 60 * 60
     /// How often the usage endpoints are asked, at most.
     public var usageRefresh: TimeInterval = 300
 
     public init() {}
 
     enum CodingKeys: String, CodingKey {
-        case quietTurn, agentSilence, commandHold, commandAbandoned, attentionAfter, attentionAfterQuiet, executingGrace, settledWindow, pendingCallHorizon, usageRefresh
+        case quietTurn, agentSilence, commandHold, commandAbandoned, attentionAfter, attentionAfterQuiet, executingGrace, settledWindow, pendingCallHorizon, openSessionHorizon, usageRefresh
     }
 
     public init(from decoder: Decoder) throws {
@@ -222,6 +226,7 @@ public struct StateThresholds: Codable, Sendable, Equatable {
         executingGrace = try c.decodeIfPresent(TimeInterval.self, forKey: .executingGrace) ?? d.executingGrace
         settledWindow = try c.decodeIfPresent(TimeInterval.self, forKey: .settledWindow) ?? d.settledWindow
         pendingCallHorizon = try c.decodeIfPresent(TimeInterval.self, forKey: .pendingCallHorizon) ?? d.pendingCallHorizon
+        openSessionHorizon = try c.decodeIfPresent(TimeInterval.self, forKey: .openSessionHorizon) ?? d.openSessionHorizon
         usageRefresh = max(try c.decodeIfPresent(TimeInterval.self, forKey: .usageRefresh) ?? d.usageRefresh, 60)
     }
 }

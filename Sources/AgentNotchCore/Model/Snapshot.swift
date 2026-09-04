@@ -34,6 +34,8 @@ public struct DashboardSnapshot: Sendable {
     public let live: [String: LiveUsage]
     /// Accounts found on this machine, in display order.
     public let accounts: [ProviderAccount]
+    /// How long an idle session stays on the card after its last record.
+    public let openSessionHorizon: TimeInterval
 
     public init(
         sessions: [AgentSession],
@@ -41,10 +43,12 @@ public struct DashboardSnapshot: Sendable {
         scannedAt: Date,
         cachedQuotaFetchedAt: [String: Date] = [:],
         live: [String: LiveUsage] = [:],
-        accounts: [ProviderAccount] = []
+        accounts: [ProviderAccount] = [],
+        openSessionHorizon: TimeInterval = StateThresholds().openSessionHorizon
     ) {
         self.sessions = sessions
         self.scannedAt = scannedAt
+        self.openSessionHorizon = openSessionHorizon
         self.cachedQuotaFetchedAt = cachedQuotaFetchedAt
         self.live = live
         self.accounts = accounts
@@ -70,6 +74,7 @@ public struct DashboardSnapshot: Sendable {
             && cachedQuotaFetchedAt == other.cachedQuotaFetchedAt
             && live == other.live
             && accounts == other.accounts
+            && openSessionHorizon == other.openSessionHorizon
     }
 
     public func sessions(for providerID: String) -> [AgentSession] {
@@ -92,9 +97,12 @@ public struct DashboardSnapshot: Sendable {
     /// workspace usually has many transcripts (resumed sessions, separate runs); only
     /// the most recent one represents it, otherwise a single project fills the list.
     /// An editor session and a terminal session in the same folder are two rows.
-    public func openSessions(for providerID: String) -> [AgentSession] {
+    /// An idle session drops off once it has been silent for `openSessionHorizon`;
+    /// one that is working, or waiting for the user, is listed however old it is.
+    public func openSessions(for providerID: String, now: Date = .now) -> [AgentSession] {
         var seen = Set<String>()
         return sessions(for: providerID)
+            .filter { $0.state != .idle || now.timeIntervalSince($0.lastActive) < openSessionHorizon }
             .sorted { $0.lastActive > $1.lastActive }
             .filter { seen.insert("\($0.source.rawValue):\($0.standardizedCWD)").inserted }
             .sorted { lhs, rhs in

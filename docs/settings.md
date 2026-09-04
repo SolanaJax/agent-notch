@@ -50,7 +50,7 @@ Discovery finds `~/.claude` (config at `~/.claude.json`), every `~/.claude-<name
 
 ## Advanced
 
-Thresholds, under `advanced`. Values in seconds in the file. The window edits `quietTurn`, `agentSilence`, `commandHold` and `usageRefresh` in minutes with a floor of one minute, and `attentionAfter` in seconds. `commandAbandoned`, `attentionAfterQuiet`, `executingGrace`, `settledWindow` and `pendingCallHorizon` are file-only. See [architecture.md](architecture.md) for where the defaults come from.
+Thresholds, under `advanced`. Values in seconds in the file. The window edits `quietTurn`, `agentSilence`, `commandHold` and `usageRefresh` in minutes with a floor of one minute, `openSessionHorizon` in hours with a floor of one hour, and `attentionAfter` in seconds. `commandAbandoned`, `attentionAfterQuiet`, `executingGrace`, `settledWindow` and `pendingCallHorizon` are file-only. See [architecture.md](architecture.md) for where the defaults come from.
 
 | Key | Default | Meaning |
 |---|---|---|
@@ -63,6 +63,7 @@ Thresholds, under `advanced`. Values in seconds in the file. The window edits `q
 | `executingGrace` | `20` | A command counts as still running this long after its shell was last seen, covering the gap before its output lands. |
 | `settledWindow` | `120` | If the transcript moved on this far past a call, the call's answer was outside the scan window. |
 | `pendingCallHorizon` | `10800` | Calls issued longer ago than this are not considered open. |
+| `openSessionHorizon` | `28800` | An idle session leaves the card once it has been silent this long. A session that is working, or waiting for you, is listed however old it is. |
 | `usageRefresh` | `300` | How often the usage endpoints are asked, at most. Minimum 60. |
 
 Model context windows, under `models.contextWindows`: a map from model id substring to window size in tokens. Applied over the bundled table. The longest matching substring wins. A model id containing `[1m]` or ending in `-1m` is always 1M, whatever the table says.

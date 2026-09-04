@@ -212,9 +212,14 @@ public struct CodexTranscriptFolder: TranscriptFolder {
             // releases; match loosely rather than pinning one build.
             if sourceName.contains("vscode") || sourceName.contains("visual studio code") || originator.contains("vscode") {
                 source = .editor
-            } else if ["cli", "exec", "tui"].contains(sourceName) || originator.contains("codex_cli") || originator.contains("codex_exec") || originator.contains("codex_tui") {
+            } else if ["cli", "tui"].contains(sourceName) || originator.contains("codex_cli") || originator.contains("codex_tui") {
                 source = .terminal
             } else if !sourceName.isEmpty || !originator.isEmpty {
+                // `codex exec` reaches here on purpose: a one-shot headless run, usually
+                // started by another agent rather than typed, with no window or tab to
+                // focus. It reports `thread_source: user`, so the subagent filter keeps
+                // it, and calling it a terminal session put a second row on a workspace
+                // where only the extension session was open.
                 source = .unknown
             }
         case "event_msg":

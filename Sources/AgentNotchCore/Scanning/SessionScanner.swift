@@ -151,7 +151,8 @@ public actor SessionScanner {
             sessions: sessions.sorted { $0.lastActive > $1.lastActive },
             scannedAt: now,
             cachedQuotaFetchedAt: cachedQuotaFetchedAt,
-            accounts: accounts
+            accounts: accounts,
+            openSessionHorizon: input.settings.advanced.openSessionHorizon
         )
     }
 

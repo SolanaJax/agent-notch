@@ -571,6 +571,10 @@ private struct AdvancedTab: View {
         Binding(get: { settings.settings.advanced[keyPath: keyPath] / 60 }, set: { settings.settings.advanced[keyPath: keyPath] = max($0, 1) * 60 })
     }
 
+    private func hours(_ keyPath: WritableKeyPath<StateThresholds, TimeInterval>) -> Binding<Double> {
+        Binding(get: { settings.settings.advanced[keyPath: keyPath] / 3_600 }, set: { settings.settings.advanced[keyPath: keyPath] = max($0, 1) * 3_600 })
+    }
+
     var body: some View {
         Form {
             Section {
@@ -580,6 +584,7 @@ private struct AdvancedTab: View {
                 LabeledContent("Open call means waiting after") {
                     HStack { TextField("", value: $settings.settings.advanced.attentionAfter, format: .number).frame(width: 60); Text("s") }
                 }
+                LabeledContent("Idle session leaves the card after") { hoursField(hours(\.openSessionHorizon)) }
                 LabeledContent("Usage endpoints asked every") { minutesField(minutes(\.usageRefresh)) }
             } header: {
                 Text("Session state thresholds")
@@ -640,5 +645,9 @@ private struct AdvancedTab: View {
 
     private func minutesField(_ binding: Binding<Double>) -> some View {
         HStack { TextField("", value: binding, format: .number).frame(width: 60); Text("min") }
+    }
+
+    private func hoursField(_ binding: Binding<Double>) -> some View {
+        HStack { TextField("", value: binding, format: .number).frame(width: 60); Text("h") }
     }
 }

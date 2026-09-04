@@ -31,6 +31,13 @@ if CommandLine.arguments[1] == "--inspect" {
         for session in snapshot.sessions.prefix(15) {
             print("  \(session.providerID) \(session.source.rawValue) \(session.state.rawValue) \(session.workspaceName) account \(session.account ?? "-") pid \(session.processIdentifier.map(String.init) ?? "-") last \(session.lastActive.relativeAgentDescription)")
         }
+        for plugin in plugins {
+            let open = snapshot.openSessions(for: plugin.id)
+            print("\(plugin.displayName) rows on the card: \(open.count) of \(snapshot.sessions(for: plugin.id).count) scanned")
+            for session in open {
+                print("  \(session.source.rawValue) \(session.state.rawValue) \(session.workspaceName) last \(session.lastActive.relativeAgentDescription)")
+            }
+        }
         exit(0)
     }
     dispatchMain()
@@ -100,6 +107,8 @@ expect(codex?.source == .editor, "Codex extension session is an editor session")
 expect(abs((codex?.gauges.first { $0.id == "context" }?.percentage ?? 0) - 23.22) < 0.02, "Codex current context")
 expect(codex?.gauges.first { $0.id == "quota" }?.percentage == 42, "Codex payload-level quota")
 expect(parseCodex("codex-cli")?.source == .terminal, "Codex CLI session is a terminal session")
+expect(parseCodex("codex-exec")?.source == .unknown, "A headless codex exec run is not a terminal session")
+expect(!ProviderSettings().sources.contains(.unknown), "Headless runs are off the card by default")
 expect(parseCodex("codex-subagent") == nil, "Codex subagent exclusion")
 let completedCodex = parseCodex("codex-complete", id: "completed", now: date("2026-08-30T10:05:00Z"))
 expect(completedCodex?.state == .idle && completedCodex?.completionSignal == true, "Codex explicit completion signal")
@@ -518,6 +527,7 @@ expect(decoded?.notch.verticalPosition == 0.5, "Missing settings keys take their
 expect(decoded?.provider("claude").sources == [.terminal], "Provider sources decode")
 expect(decoded?.provider("codex").enabled == true, "A provider absent from the file is enabled with defaults")
 expect(decoded?.advanced.agentSilence == 45 * 60, "Thresholds default when absent")
+expect(decoded?.advanced.openSessionHorizon == 8 * 60 * 60, "The open-session horizon defaults when absent")
 let misspelt = try? JSONDecoder().decode(AppSettings.self, from: Data(#"{"notch":{"placement":"top","width":80},"providers":{"claude":{"sources":["editor","voice"]}}}"#.utf8))
 expect(misspelt?.notch.placement == .left && misspelt?.notch.width == 80, "An unknown placement takes its default and keeps the keys beside it")
 expect(misspelt?.provider("claude").sources == [.editor, .terminal], "An unknown source falls back to the default set, not to a rejected file")
@@ -597,6 +607,17 @@ if let codex {
     editorTwin.lastActive = codex.lastActive.addingTimeInterval(-60)
     let oneRow = DashboardSnapshot(sessions: [codex, editorTwin], scannedAt: .now)
     expect(oneRow.openSessions(for: "codex").count == 1, "Two transcripts of one workspace and source are one row")
+    var abandoned = codex
+    abandoned.state = .idle
+    abandoned.lastActive = codex.lastActive.addingTimeInterval(-9 * 60 * 60)
+    let aged = DashboardSnapshot(sessions: [abandoned], scannedAt: codex.lastActive)
+    expect(aged.openSessions(for: "codex", now: codex.lastActive).isEmpty, "An idle session silent past the horizon leaves the card")
+    var asking = abandoned
+    asking.state = .waiting
+    let held = DashboardSnapshot(sessions: [asking], scannedAt: codex.lastActive)
+    expect(held.openSessions(for: "codex", now: codex.lastActive).count == 1, "A session waiting for the user is listed however old it is")
+    let recent = DashboardSnapshot(sessions: [abandoned], scannedAt: codex.lastActive, openSessionHorizon: 10 * 60 * 60)
+    expect(recent.openSessions(for: "codex", now: codex.lastActive).count == 1, "A longer horizon keeps the same idle session")
 }
 
 // MARK: Registry
