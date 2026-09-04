@@ -1,0 +1,227 @@
+import Foundation
+
+/// Every choice a user can make without changing source. Stored as JSON at
+/// `~/Library/Application Support/AgentNotch/settings.json`. Every field has a
+/// default, so a file from an older build, or a hand-edited one with keys
+/// missing, still loads.
+public struct AppSettings: Codable, Sendable, Equatable {
+    public var providers: [String: ProviderSettings] = [:]
+    public var notch = NotchSettings()
+    public var notices = NoticeSettings()
+    public var apps = AppsSettings()
+    public var models = ModelSettings()
+    public var advanced = StateThresholds()
+    /// Set once the first-launch callout that points at the notch has been dismissed.
+    public var welcomeShown = false
+
+    public init() {}
+
+    public func provider(_ id: String) -> ProviderSettings {
+        providers[id] ?? ProviderSettings()
+    }
+
+    public mutating func update(_ id: String, _ change: (inout ProviderSettings) -> Void) {
+        var settings = provider(id)
+        change(&settings)
+        providers[id] = settings
+    }
+
+    enum CodingKeys: String, CodingKey { case providers, notch, notices, apps, models, advanced, welcomeShown }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        providers = try c.decodeIfPresent([String: ProviderSettings].self, forKey: .providers) ?? [:]
+        notch = try c.decodeIfPresent(NotchSettings.self, forKey: .notch) ?? NotchSettings()
+        notices = try c.decodeIfPresent(NoticeSettings.self, forKey: .notices) ?? NoticeSettings()
+        apps = try c.decodeIfPresent(AppsSettings.self, forKey: .apps) ?? AppsSettings()
+        models = try c.decodeIfPresent(ModelSettings.self, forKey: .models) ?? ModelSettings()
+        advanced = try c.decodeIfPresent(StateThresholds.self, forKey: .advanced) ?? StateThresholds()
+        welcomeShown = try c.decodeIfPresent(Bool.self, forKey: .welcomeShown) ?? false
+    }
+}
+
+public struct ProviderSettings: Codable, Sendable, Equatable {
+    public var enabled = true
+    /// Which session sources are shown. `unknown` covers SDK runs and entry points
+    /// this build does not recognise; off by default because those are rarely
+    /// something a person is waiting on.
+    public var sources: Set<SessionSource> = [.editor, .terminal]
+    /// Account home directories beyond the ones discovery finds on its own.
+    public var extraHomes: [String] = []
+    /// Display name per account id (a home path). Missing entries use the
+    /// provider's own name for the account.
+    public var accountNames: [String: String] = [:]
+    /// Account ids that stay out of the notch and cards.
+    public var hiddenAccounts: Set<String> = []
+
+    public init() {}
+
+    enum CodingKeys: String, CodingKey { case enabled, sources, extraHomes, accountNames, hiddenAccounts }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        enabled = try c.decodeIfPresent(Bool.self, forKey: .enabled) ?? true
+        // A misspelt value falls back to its default rather than rejecting the whole
+        // file, which would reset every other setting on the next save.
+        sources = (try? c.decodeIfPresent(Set<SessionSource>.self, forKey: .sources)) ?? [.editor, .terminal]
+        extraHomes = try c.decodeIfPresent([String].self, forKey: .extraHomes) ?? []
+        accountNames = try c.decodeIfPresent([String: String].self, forKey: .accountNames) ?? [:]
+        hiddenAccounts = try c.decodeIfPresent(Set<String>.self, forKey: .hiddenAccounts) ?? []
+    }
+}
+
+/// Where the notch lives. A screen edge, or the menu bar as one status item per
+/// provider.
+public enum NotchPlacement: String, Codable, Sendable, CaseIterable {
+    case left
+    case right
+    case menuBar
+}
+
+public struct NotchSettings: Codable, Sendable, Equatable {
+    public var placement: NotchPlacement = .left
+    /// 0 is the top of the screen, 1 the bottom, 0.5 centred. Edge placements only.
+    public var verticalPosition: Double = 0.5
+    /// Size the notch from the Dock, so the two edges match. Off, `width` is used.
+    public var followDock = true
+    public var width: Double = 62
+    /// Start pinned: the notch stays on screen instead of hiding when the pointer
+    /// leaves. In the menu bar, the open card stays until clicked away.
+    public var alwaysVisible = false
+    /// Show the session-window percentage beside each menu bar ring.
+    public var menuBarPercentage = true
+
+    public init() {}
+
+    enum CodingKeys: String, CodingKey { case placement, verticalPosition, followDock, width, alwaysVisible, menuBarPercentage }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        placement = (try? c.decodeIfPresent(NotchPlacement.self, forKey: .placement)) ?? .left
+        verticalPosition = min(max(try c.decodeIfPresent(Double.self, forKey: .verticalPosition) ?? 0.5, 0), 1)
+        followDock = try c.decodeIfPresent(Bool.self, forKey: .followDock) ?? true
+        width = min(max(try c.decodeIfPresent(Double.self, forKey: .width) ?? 62, 40), 120)
+        alwaysVisible = try c.decodeIfPresent(Bool.self, forKey: .alwaysVisible) ?? false
+        menuBarPercentage = try c.decodeIfPresent(Bool.self, forKey: .menuBarPercentage) ?? true
+    }
+}
+
+public struct NoticeSettings: Codable, Sendable, Equatable {
+    public var finished = true
+    public var waiting = true
+    public var finishedSeconds: Double = 7
+    public var waitingSeconds: Double = 15
+    public var sound = false
+
+    public init() {}
+
+    enum CodingKeys: String, CodingKey { case finished, waiting, finishedSeconds, waitingSeconds, sound }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        finished = try c.decodeIfPresent(Bool.self, forKey: .finished) ?? true
+        waiting = try c.decodeIfPresent(Bool.self, forKey: .waiting) ?? true
+        finishedSeconds = min(max(try c.decodeIfPresent(Double.self, forKey: .finishedSeconds) ?? 7, 2), 60)
+        waitingSeconds = min(max(try c.decodeIfPresent(Double.self, forKey: .waitingSeconds) ?? 15, 2), 120)
+        sound = try c.decodeIfPresent(Bool.self, forKey: .sound) ?? false
+    }
+}
+
+public struct AppsSettings: Codable, Sendable, Equatable {
+    /// Editors and terminals beyond the bundled list.
+    public var additional: [KnownApp] = []
+    /// Where a terminal session with no reachable window is sent: a tmux or ssh
+    /// session has no GUI ancestor, so the best the app can do is activate this.
+    public var defaultTerminalBundleID: String?
+    /// Select the exact terminal tab by tty where the terminal supports it. Costs one
+    /// Automation permission prompt per terminal app the first time.
+    public var selectTerminalTabs = true
+
+    public init() {}
+
+    enum CodingKeys: String, CodingKey { case additional, defaultTerminalBundleID, selectTerminalTabs }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        additional = (try? c.decodeIfPresent([KnownApp].self, forKey: .additional)) ?? []
+        defaultTerminalBundleID = try c.decodeIfPresent(String.self, forKey: .defaultTerminalBundleID)
+        selectTerminalTabs = try c.decodeIfPresent(Bool.self, forKey: .selectTerminalTabs) ?? true
+    }
+}
+
+public struct ModelSettings: Codable, Sendable, Equatable {
+    /// Model id substring to context window size, applied over the bundled table.
+    public var contextWindows: [String: Int] = [:]
+
+    public init() {}
+
+    enum CodingKeys: String, CodingKey { case contextWindows }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        contextWindows = try c.decodeIfPresent([String: Int].self, forKey: .contextWindows) ?? [:]
+    }
+}
+
+/// How long each kind of silence may last before a session is judged finished or
+/// lost. These are measurements, not preferences, so they live in the advanced
+/// section of the settings file rather than the window. The defaults come from
+/// real sessions on one machine; see docs/architecture.md for the samples.
+public struct StateThresholds: Codable, Sendable, Equatable {
+    /// A turn with nothing outstanding stays working this long after its last record.
+    public var quietTurn: TimeInterval = 15 * 60
+    /// An agent that has written nothing for this long is taken as gone. Measured
+    /// over 262 subagent runs: median 6.7 minutes, longest 102, worst mid-run
+    /// silence 28 minutes at the 99th percentile.
+    public var agentSilence: TimeInterval = 45 * 60
+    /// An open command output file holds the session this long after the main
+    /// loop's last record.
+    public var commandHold: TimeInterval = 60 * 60
+    /// How far the main loop may run past a command's last output before that
+    /// command is taken as abandoned.
+    public var commandAbandoned: TimeInterval = 10 * 60
+    /// An open call with no agent behind it means the loop is waiting on a person
+    /// once it has been open this long. This applies to calls whose work shows in
+    /// the process table as a running shell, where the table is the counter-evidence.
+    /// Re-measured over 22,000 calls across a week: shell calls are answered in 2.8
+    /// seconds at the median but run past a minute 1,064 times, so duration alone
+    /// says nothing and the table does the work.
+    public var attentionAfter: TimeInterval = 60
+    /// The same, for a call whose work never reaches the process table: no shell to
+    /// see, so nothing can contradict a long silence. Over the same week the longest
+    /// such call that was not a prompt took 136 seconds, and every editing call that
+    /// ran past three minutes was a prompt, so three minutes separates the two.
+    public var attentionAfterQuiet: TimeInterval = 180
+    /// How long a command counts as still running after its shell was last seen. A
+    /// scan can land between a command's shell exiting and its result reaching the
+    /// transcript, and without this hold that gap reads as a question.
+    public var executingGrace: TimeInterval = 20
+    /// If the transcript moved on this far past a call, the loop was not blocked by
+    /// it: its result sits in the part of a long file the scan window skips.
+    public var settledWindow: TimeInterval = 120
+    /// How far back a call may have been issued and still count as open.
+    public var pendingCallHorizon: TimeInterval = 3 * 60 * 60
+    /// How often the usage endpoints are asked, at most.
+    public var usageRefresh: TimeInterval = 300
+
+    public init() {}
+
+    enum CodingKeys: String, CodingKey {
+        case quietTurn, agentSilence, commandHold, commandAbandoned, attentionAfter, attentionAfterQuiet, executingGrace, settledWindow, pendingCallHorizon, usageRefresh
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        let d = StateThresholds()
+        quietTurn = try c.decodeIfPresent(TimeInterval.self, forKey: .quietTurn) ?? d.quietTurn
+        agentSilence = try c.decodeIfPresent(TimeInterval.self, forKey: .agentSilence) ?? d.agentSilence
+        commandHold = try c.decodeIfPresent(TimeInterval.self, forKey: .commandHold) ?? d.commandHold
+        commandAbandoned = try c.decodeIfPresent(TimeInterval.self, forKey: .commandAbandoned) ?? d.commandAbandoned
+        attentionAfter = try c.decodeIfPresent(TimeInterval.self, forKey: .attentionAfter) ?? d.attentionAfter
+        attentionAfterQuiet = try c.decodeIfPresent(TimeInterval.self, forKey: .attentionAfterQuiet) ?? d.attentionAfterQuiet
+        executingGrace = try c.decodeIfPresent(TimeInterval.self, forKey: .executingGrace) ?? d.executingGrace
+        settledWindow = try c.decodeIfPresent(TimeInterval.self, forKey: .settledWindow) ?? d.settledWindow
+        pendingCallHorizon = try c.decodeIfPresent(TimeInterval.self, forKey: .pendingCallHorizon) ?? d.pendingCallHorizon
+        usageRefresh = max(try c.decodeIfPresent(TimeInterval.self, forKey: .usageRefresh) ?? d.usageRefresh, 60)
+    }
+}

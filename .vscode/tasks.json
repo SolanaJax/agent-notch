@@ -1,0 +1,41 @@
+{
+  "version": "2.0.0",
+  "tasks": [
+    {
+      "label": "Agent Notch: Build app",
+      "type": "shell",
+      "command": "${workspaceFolder}/scripts/build-app.sh",
+      "problemMatcher": [],
+      "group": {
+        "kind": "build",
+        "isDefault": true
+      },
+      "presentation": {
+        "reveal": "silent",
+        "panel": "dedicated"
+      }
+    },
+    {
+      "label": "Agent Notch: Run app",
+      "type": "shell",
+      "command": "/usr/bin/open",
+      "args": ["${workspaceFolder}/dist/AgentNotch.app"],
+      "dependsOn": "Agent Notch: Build app",
+      "problemMatcher": [],
+      "presentation": {
+        "reveal": "never",
+        "panel": "dedicated"
+      }
+    },
+    {
+      "label": "Agent Notch: Self-test",
+      "type": "shell",
+      "command": "${workspaceFolder}/scripts/self-test.sh",
+      "problemMatcher": [],
+      "presentation": {
+        "reveal": "always",
+        "panel": "dedicated"
+      }
+    }
+  ]
+}

@@ -1,0 +1,3 @@
+{"type":"session_meta","payload":{"cwd":"/Users/test/work/completed","source":"vscode","originator":"codex_vscode","thread_source":"user","timestamp":"2026-08-30T10:00:00Z"}}
+{"type":"event_msg","timestamp":"2026-08-30T10:01:00Z","payload":{"type":"task_started","model_context_window":258400}}
+{"type":"event_msg","timestamp":"2026-08-30T10:04:00Z","payload":{"type":"task_complete"}}

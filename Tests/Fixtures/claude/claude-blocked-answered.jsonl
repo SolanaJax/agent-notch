@@ -1,0 +1,4 @@
+{"type":"user","cwd":"/Users/test/work/acme","entrypoint":"vscode","gitBranch":"feature/x","timestamp":"2026-08-30T10:00:00.000Z","message":{"role":"user","content":"run the review"}}
+{"type":"assistant","timestamp":"2026-08-30T10:00:05.000Z","message":{"model":"claude-opus-5","stop_reason":"tool_use","usage":{"input_tokens":1000,"output_tokens":50},"content":[{"type":"tool_use","id":"toolu_sub01","name":"Agent","input":{}}]}}
+{"type":"user","timestamp":"2026-08-30T10:00:20.000Z","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"toolu_sub01","content":"done"}]}}
+{"type":"assistant","timestamp":"2026-08-30T10:00:25.000Z","message":{"model":"claude-opus-5","stop_reason":"end_turn","usage":{"input_tokens":1200,"output_tokens":80},"content":[{"type":"text","text":"finished"}]}}

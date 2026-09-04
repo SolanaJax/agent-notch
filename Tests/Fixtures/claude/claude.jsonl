@@ -1,0 +1,2 @@
+{"type":"user","cwd":"/Users/test/work/claude-app","sessionId":"abc","timestamp":"2026-08-30T10:00:00Z","entrypoint":"claude-vscode"}
+{"type":"assistant","cwd":"/Users/test/work/claude-app","sessionId":"abc","timestamp":"2026-08-30T10:01:00Z","message":{"model":"claude-sonnet-4","stop_reason":"end_turn","usage":{"input_tokens":10000,"cache_creation_input_tokens":1000,"cache_read_input_tokens":20000,"output_tokens":3000}}}

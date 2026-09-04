@@ -1,0 +1,1 @@
+{"cachedUsageUtilization":{"fetchedAtMs":1788082200000,"accountUuid":"not-retained","utilization":{"five_hour":{"utilization":31,"resets_at":"2026-08-30T11:00:00Z"},"limits":[{"kind":"five_hour","percent":44,"is_active":true,"resets_at":"2026-08-30T11:30:00Z"}]}}}

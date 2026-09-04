@@ -1,0 +1,23 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  build-and-test:
+    # macos-15 runners ship Xcode 16, which is the Swift 6 toolchain the package needs.
+    # Its SDK predates macOS 26, so this builds the material fallback rather than
+    # Liquid Glass, which the views already handle.
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+      - name: Toolchain
+        run: swift --version
+      - name: Self-test
+        run: swift run agentnotch-selftest Tests/Fixtures
+      - name: XCTest
+        run: swift test
+      - name: Release build
+        run: swift build -c release

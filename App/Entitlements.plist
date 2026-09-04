@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <!-- Terminal tab selection runs osascript against Terminal.app and iTerm2. Under
+       the hardened runtime that notarisation requires, Apple Events need this. -->
+  <key>com.apple.security.automation.apple-events</key><true/>
+</dict>
+</plist>
