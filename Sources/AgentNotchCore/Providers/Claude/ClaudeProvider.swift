@@ -123,22 +123,31 @@ public struct ClaudeProvider: ProviderPlugin {
     }
 
     /// Claude Code writes `<home>/sessions/<pid>.json` for every running session,
-    /// naming its session id and working directory. That is an exact link from a
-    /// transcript to its process, where the working directory alone cannot separate
-    /// two sessions in one folder. Files of exited processes linger and are ignored
-    /// by the caller, which checks the pid against the process table.
-    public func sessionProcesses(for account: ProviderAccount) -> [String: Int32] {
+    /// naming its session id, working directory, and when it registered. That is an
+    /// exact link from a transcript to its process, where the working directory alone
+    /// cannot separate two sessions in one folder. Files of exited processes linger;
+    /// the caller checks the pid against the process table and its start time against
+    /// the record, so neither a stale file nor a recycled pid claims a session. The
+    /// file carries no state: it says which process, never what it is doing.
+    public func sessionProcesses(for account: ProviderAccount) -> [String: SessionProcess] {
         let directory = account.home.appending(path: "sessions", directoryHint: .isDirectory)
         guard let entries = try? FileManager.default.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil, options: [.skipsHiddenFiles]) else { return [:] }
-        var mapping: [String: Int32] = [:]
+        var mapping: [String: SessionProcess] = [:]
         for entry in entries where entry.pathExtension == "json" {
-            guard let data = try? Data(contentsOf: entry),
-                  let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-                  let sessionID = JSON.string(root["sessionId"]),
-                  let pid = JSON.number(root["pid"]).flatMap({ Int32(exactly: $0) }) else { continue }
-            mapping[sessionID] = pid
+            guard let data = try? Data(contentsOf: entry), let link = Self.sessionProcess(from: data) else { continue }
+            mapping[link.sessionID] = link.process
         }
         return mapping
+    }
+
+    /// One registry record. `startedAt` is epoch milliseconds; `procStart`, a ctime
+    /// string in UTC, is the same fact and is not read, because a timezone slip there
+    /// is a whole day of error.
+    public static func sessionProcess(from data: Data) -> (sessionID: String, process: SessionProcess)? {
+        guard let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let sessionID = JSON.string(root["sessionId"]),
+              let pid = JSON.number(root["pid"]).flatMap({ Int32(exactly: $0) }) else { return nil }
+        return (sessionID, SessionProcess(pid: pid, startedAt: Date.parseAgentTimestamp(root["startedAt"])))
     }
 
     // MARK: Credentials
@@ -188,16 +197,33 @@ public struct ClaudeProvider: ProviderPlugin {
             return .success(token)
         }
         let cacheService = cacheKeychainService(for: configHome)
-        if case .success(let cached) = Keychain.read(Keychain.query(service: cacheService), interactive: false),
-           let token = parseCredentials(cached), !token.isExpired {
-            return .success(token)
-        }
         let claudeService = keychainService(for: configHome)
+        // Claude Code's item is asked when it last changed, which needs no access to
+        // its data and raises no dialog. The copy this app keeps records the stamp it
+        // was taken at, so the two together say whether a re-read could return
+        // anything new. An unchanged item cannot, and re-reading one can only cost a
+        // dialog; an expired token stays unchanged until the CLI rotates it, which
+        // can be hours.
+        let sourceStamp = Keychain.modificationDate(service: claudeService).map(stamp)
+        let own = Keychain.readOwnItem(service: cacheService)
+        let cached = own.flatMap { parseCredentials($0.data) }
+        switch reuse(cached: cached, storedStamp: own?.comment, sourceStamp: sourceStamp) {
+        case .serveCached:
+            if let cached { return .success(cached) }
+        case .expiredUnchanged:
+            return .failure(.expired)
+        case .readSource:
+            break
+        }
         let silent = Keychain.value(service: claudeService, interactive: false)
         let outcome: Result<Data, CredentialFailure>
         if case .failure(.denied) = silent {
             if let raw = Keychain.securityToolRead(service: claudeService) {
                 outcome = .success(raw)
+            } else if let cached, !cached.isExpired {
+                // The item moved but will not be read silently. A live copy in hand
+                // beats a dialog; the copy is re-checked against the item next time.
+                return .success(cached)
             } else {
                 outcome = Keychain.value(service: claudeService, interactive: true)
             }
@@ -209,12 +235,38 @@ public struct ClaudeProvider: ProviderPlugin {
             return .failure(failure)
         case .success(let raw):
             guard let token = parseCredentials(raw) else { return .failure(.notSignedIn) }
-            guard !token.isExpired else { return .failure(.expired) }
-            // Only a live token is worth keeping; an expired copy would just add a
-            // read that always misses.
-            Keychain.replaceOwnItem(service: cacheService, label: "Agent Notch usage token cache", data: raw)
-            return .success(token)
+            // The copy is kept whether the token is live or expired, with the stamp of
+            // the item it came from. An expired copy is what lets the next call answer
+            // "still expired" from the stamp alone instead of reading the item again.
+            Keychain.replaceOwnItem(service: cacheService, label: "Agent Notch usage token cache", data: raw, comment: sourceStamp)
+            return token.isExpired ? .failure(.expired) : .success(token)
         }
+    }
+
+    /// What a credential read should do, given the copy in hand and whether the
+    /// source item has changed since the copy was taken.
+    public enum CredentialReuse: Sendable, Equatable {
+        /// The copy is live and the source has not moved, or cannot be asked.
+        case serveCached
+        /// The copy is expired and the source has not moved, so reading it would
+        /// return the same expired token.
+        case expiredUnchanged
+        /// No copy, or the source has changed since it was taken.
+        case readSource
+    }
+
+    public static func reuse(cached: CredentialToken?, storedStamp: String?, sourceStamp: String?) -> CredentialReuse {
+        guard let cached else { return .readSource }
+        let comparable = storedStamp != nil && sourceStamp != nil
+        let unchanged = comparable && storedStamp == sourceStamp
+        if !cached.isExpired { return !comparable || unchanged ? .serveCached : .readSource }
+        return unchanged ? .expiredUnchanged : .readSource
+    }
+
+    /// The stamp stored beside the copy: the source item's modification time, to
+    /// the millisecond, as text the keychain will hold in a comment attribute.
+    static func stamp(_ date: Date) -> String {
+        String(format: "%.3f", date.timeIntervalSince1970)
     }
 
     public func discardCachedCredential(for account: ProviderAccount) {
@@ -253,7 +305,7 @@ public struct ClaudeProvider: ProviderPlugin {
             case 401, 403:
                 return .failed("sign in again", unauthorized: true)
             case 429:
-                return .failed("rate limited")
+                return .failed("rate limited", rateLimited: true, retryAfter: RetryAfter.seconds(from: http))
             default:
                 return .failed("HTTP \(http.statusCode)")
             }

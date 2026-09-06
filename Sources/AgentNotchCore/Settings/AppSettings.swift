@@ -26,6 +26,14 @@ public struct AppSettings: Codable, Sendable, Equatable {
         providers[id] = settings
     }
 
+    /// Whether a provider's ring, card and sessions are shown. An explicit choice
+    /// wins; until one is made, a provider is tracked when its tool is on this Mac,
+    /// so a provider added in a later build does not put an empty ring on every
+    /// notch and a tool that is installed is picked up with no setting at all.
+    public func isEnabled(_ plugin: any ProviderPlugin, home: URL = FileManager.default.homeDirectoryForCurrentUser) -> Bool {
+        providers[plugin.id]?.enabled ?? plugin.isAvailable(home: home)
+    }
+
     enum CodingKeys: String, CodingKey { case providers, notch, notices, apps, models, advanced, welcomeShown }
 
     public init(from decoder: Decoder) throws {
@@ -41,7 +49,9 @@ public struct AppSettings: Codable, Sendable, Equatable {
 }
 
 public struct ProviderSettings: Codable, Sendable, Equatable {
-    public var enabled = true
+    /// Nil until the person decides; `AppSettings.isEnabled` then asks the provider
+    /// whether its tool is installed.
+    public var enabled: Bool?
     /// Which session sources are shown. `unknown` covers SDK runs and entry points
     /// this build does not recognise; off by default because those are rarely
     /// something a person is waiting on.
@@ -60,7 +70,7 @@ public struct ProviderSettings: Codable, Sendable, Equatable {
 
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
-        enabled = try c.decodeIfPresent(Bool.self, forKey: .enabled) ?? true
+        enabled = try c.decodeIfPresent(Bool.self, forKey: .enabled)
         // A misspelt value falls back to its default rather than rejecting the whole
         // file, which would reset every other setting on the next save.
         sources = (try? c.decodeIfPresent(Set<SessionSource>.self, forKey: .sources)) ?? [.editor, .terminal]
@@ -75,7 +85,15 @@ public struct ProviderSettings: Codable, Sendable, Equatable {
 public enum NotchPlacement: String, Codable, Sendable, CaseIterable {
     case left
     case right
+    /// A bar hanging from the top of the screen, rings side by side. On a Mac with a
+    /// notch of its own the bar grows out of that notch rather than sitting under it.
+    case top
     case menuBar
+
+    /// A slab on a screen edge, as opposed to items in the menu bar.
+    public var isEdge: Bool { self != .menuBar }
+    /// The rings run across the screen rather than down it.
+    public var isHorizontal: Bool { self == .top }
 }
 
 public struct NotchSettings: Codable, Sendable, Equatable {

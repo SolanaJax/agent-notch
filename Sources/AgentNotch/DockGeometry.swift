@@ -1,6 +1,20 @@
 import AppKit
 import ApplicationServices
 
+extension NSScreen {
+    /// The display's own notch, the camera housing on a MacBook. AppKit never names it
+    /// directly; it reports the two menu bar strips either side of it, so the notch is
+    /// what is left between them, and the safe-area inset is its height. Nil on a
+    /// display without one. Measured here: 185 by 33 points.
+    var hardwareNotch: CGSize? {
+        guard let left = auxiliaryTopLeftArea, let right = auxiliaryTopRightArea else { return nil }
+        let width = frame.width - left.width - right.width
+        let height = safeAreaInsets.top
+        guard width > 0, height > 0 else { return nil }
+        return CGSize(width: width.rounded(), height: height.rounded())
+    }
+}
+
 /// The Dock's own geometry.
 ///
 /// The notch sits on the opposite edge of the same screen, so it should be the same

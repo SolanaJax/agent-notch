@@ -2,16 +2,16 @@
 
 # Agent Notch
 
-Agent Notch is a native macOS overlay that shows what your coding agents are doing. A thin notch sits on one screen edge, or one item per provider sits in the menu bar. Hover the notch, or look at the menu bar items, to see one ring per provider: subscription quota on the outside, a white arc spinning inside while an agent works, an amber arc holding still when one has stopped to ask you something. Hover a ring for a card with every quota window and every open session with its state, model, and context pressure. When a run finishes, or stops for your input, a small notice appears; click it to jump to that window or terminal tab.
+Agent Notch is a native macOS overlay that shows what your coding agents are doing. A thin notch sits on one screen edge, a bar hangs from the top of the screen (on a MacBook it grows out of the display's own notch), or one item per provider sits in the menu bar. Hover the notch, or look at the menu bar items, to see one ring per provider: subscription quota on the outside, a white arc spinning inside while an agent works, an amber arc holding still when one has stopped to ask you something. Hover a ring for a card with every quota window and every open session with its state, model, and context pressure. When a run finishes, or stops for your input, a small notice appears; click it to jump to that window or terminal tab.
 
-It tracks **Claude Code** and **Codex**, whether they run in a terminal or in an editor extension, and any number of logins per provider, each with its own quota, its own meters, and its own label on every session. Other providers can be added in code; see [docs/providers.md](docs/providers.md).
+It tracks **Claude Code**, **Codex** and **Cursor**, whether they run in a terminal or in an editor extension, and any number of logins per provider, each with its own quota, its own meters, and its own label on every session. Other providers can be added in code; see [docs/providers.md](docs/providers.md).
 
-It runs as an accessory app with no Dock icon. The notch sits on the left or right screen edge, or, if you prefer, becomes one small menu bar item per provider. macOS 14 or newer.
+It runs as an accessory app with no Dock icon. The notch sits on the left, right or top edge, or, if you prefer, becomes one small menu bar item per provider. macOS 14 or newer.
 
 ## Requirements
 
 - macOS 14 or newer and a Swift 6 toolchain: the Command Line Tools from Xcode 16 or newer (`xcode-select --install`). Full Xcode is not needed. The package has no dependencies.
-- Claude Code and/or Codex installed and signed in, from the CLI or an editor extension.
+- Claude Code, Codex, or Cursor installed and signed in, from the CLI or an editor extension. Cursor is tracked by default only where it is installed; Settings can turn any provider on or off.
 
 Building against the macOS 26 SDK gives the Liquid Glass surfaces; an older SDK builds a material fallback with the same layout. Either way the app runs on macOS 14 and newer.
 
@@ -38,7 +38,7 @@ Keychain dialogs should not appear; tokens are read silently first, then the sam
 
 ## Settings
 
-Right-click the notch or a menu bar item, or click the gear on a card, for **Settings…**. Everything a person might want to change is there: which providers to track, whether to show terminal or editor sessions, Claude logins (with a guided flow for creating another one), where the notch lives (left edge, right edge, or menu bar), notices, launch at login, editors and terminals, and the model context table. Settings are plain JSON at `~/Library/Application Support/AgentNotch/settings.json`; every key is documented in [docs/settings.md](docs/settings.md).
+Right-click the notch or a menu bar item, or click the gear on a card, for **Settings…**. Everything a person might want to change is there: which providers to track, whether to show terminal or editor sessions, Claude logins (with a guided flow for creating another one), where the notch lives (left edge, right edge, top edge, or menu bar), notices, launch at login, editors and terminals, and the model context table. Settings are plain JSON at `~/Library/Application Support/AgentNotch/settings.json`; every key is documented in [docs/settings.md](docs/settings.md).
 
 The same right-click menu has **Refresh usage now**. A card's header has a **pin**, which keeps the notch (or, in the menu bar, the card) open, and a **detach** button, which moves the cards into a floating window that stays above the editor without taking focus; that window has one toggle per provider.
 
@@ -52,7 +52,7 @@ The full setup, for VS Code, terminals, other editors, and per-project switching
 
 ## How it decides what a session is doing
 
-Claude writes no lifecycle events, so state is reconstructed from evidence: open tool calls, subagent transcripts, command output files, the harness's queue log, and the process table. A session is **working** while any of those shows work in progress, **waiting for you** when the main loop is inside a call that nothing is answering, and **idle** on an explicit end. Codex writes `task_started` and `task_complete`. The rules, the measurements behind the thresholds, and the limits are in [docs/architecture.md](docs/architecture.md).
+Claude writes no lifecycle events, so state is reconstructed from evidence: open tool calls, subagent transcripts, command output files, the harness's queue log, and the process table. A session is **working** while any of those shows work in progress, **waiting for you** when the main loop is inside a call that nothing is answering, and **idle** on an explicit end. Codex writes `task_started` and `task_complete`. Cursor keeps a running flag and a blocked flag per chat in the editor's own store, read live. The rules, the measurements behind the thresholds, and the limits are in [docs/architecture.md](docs/architecture.md).
 
 ## What it reads and what leaves the machine
 
@@ -74,10 +74,11 @@ Everything is local and read-only. The only requests that leave the machine go t
 ## Limits
 
 - A session under tmux or ssh has no window this app can reach. It is tracked; a click activates the default terminal chosen in Settings.
-- Two Codex processes in the same folder cannot be told apart, because Codex transcripts record no process id. Claude sessions are linked to their exact process through the harness's own session files.
+- Two Codex processes in the same folder cannot be told apart, because Codex transcripts record no process id. Claude sessions are linked to their exact process through the harness's own session files, checked against the process's start time so a recycled pid is never mistaken for it, and two Claude sessions in one folder are two rows.
+- Cursor records no model per chat, so Cursor rows carry no model or context meter, and the process table can only say whether Cursor is open, not which chat is where.
 - The context meter is an estimate: transcripts record the model but not its window size. The table in Settings can be corrected.
 - The Codex extension's server process runs with `/` as its directory, so the process table cannot confirm which workspace it serves. Those sessions rely on the transcript and the editor window instead.
 
 ## Trademarks
 
-The Claude and OpenAI marks are trademarks of Anthropic and OpenAI. They are used here to identify the services this app reads; no affiliation or endorsement is implied.
+The Claude and OpenAI marks are trademarks of Anthropic and OpenAI. They are used here to identify the services this app reads; no affiliation or endorsement is implied. Cursor is a trademark of Anysphere; its mark is not reproduced, and a plain geometric cube stands in for it.

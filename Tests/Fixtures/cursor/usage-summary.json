@@ -1,0 +1,1 @@
+{"billingCycleStart":"2026-08-24T03:32:15.933Z","billingCycleEnd":"2026-09-24T03:32:15.933Z","membershipType":"free","isUnlimited":false,"individualUsage":{"plan":{"enabled":true,"used":0,"limit":0,"remaining":0,"breakdown":{"included":0,"bonus":19,"total":19},"autoPercentUsed":0,"apiPercentUsed":19,"totalPercentUsed":9.5},"onDemand":{"enabled":false,"used":0,"limit":null}}}

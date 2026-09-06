@@ -10,12 +10,15 @@ Agent Notch reads local files and the process table, and makes two kinds of netw
 | `<session>/subagents/agent-*.jsonl` and `.meta.json` | Whether a subagent is still running, and which call spawned it |
 | `/tmp/claude-<uid>/**/tasks/*.output` | Whether a background command has exited |
 | `~/.codex/sessions/**/*.jsonl` (or `$CODEX_HOME`) | Codex sessions: state, context, rate limits |
+| `~/.codex/state_<n>.sqlite`, read-only | Which rollouts are a person's own and not archived, so only those are read |
+| `~/Library/Application Support/Cursor/User/globalStorage/state.vscdb`, read-only | Cursor chats: running and blocked flags, workspace; the editor's own session token, for the usage request |
+| `~/Library/Application Support/Cursor/User/workspaceStorage/*/workspace.json` | The folder a Cursor chat belongs to, when its row does not say |
 | `~/.claude.json` for the default home, `<home>/.claude.json` for the others | Login discovery, project attribution, stale quota fallback |
-| `<home>/sessions/*.json` | Which process runs which session |
+| `<home>/sessions/*.json` | Which process runs which session, and when it started |
 | The process table, through libproc and `sysctl` | Which agent processes run, their working directory, their controlling tty, `CLAUDE_CONFIG_DIR` / `CODEX_HOME` from their environment, and for `node` processes the script argument, to recognise an npm install |
 | Window titles and document URLs of listed editors and terminals, through Accessibility | Matching a session to a window |
 | `<home>/.credentials.json`, if a login keeps its token in a file | Claude token |
-| Keychain item `Claude Code-credentials[-hash]` | Claude token, read once per token lifetime, silently first |
+| Keychain item `Claude Code-credentials[-hash]` | Claude token, read silently first, and only when the item's modification date has changed since the last read; the date alone is asked on every refresh and needs no access to the data |
 | `~/.codex/auth.json`, or keychain item `Codex Auth` if the file is missing (read silently) | Codex token |
 | This app's own environment | `CODEX_HOME`, to find the Codex home |
 
@@ -25,13 +28,14 @@ Transcripts are read in bounded slices. What is kept and shown is metadata: the 
 
 - `GET https://api.anthropic.com/api/oauth/usage`, once per Claude login, with that login's token.
 - `GET https://chatgpt.com/backend-api/wham/usage`, with the Codex token.
+- `GET https://cursor.com/api/usage-summary`, with the session cookie Cursor's own dashboard sends, when Cursor is tracked.
 
-Both are the requests the vendors' own CLIs make. Refreshes run at most every five minutes by default, and within about thirty seconds of a session finishing. Nothing else is sent.
+All three are the requests the vendors' own tools make. Refreshes run at most every five minutes by default, and within about thirty seconds of a session finishing. An account whose endpoint answers 429 is paused for a minute, doubling per repeat, up to fifteen minutes. Nothing else is sent.
 
 ## What is written
 
-- `~/Library/Application Support/AgentNotch/settings.json` and `live-usage.json` (quota numbers and a fetch time, no tokens).
-- A keychain item the app owns, `AgentNotch-credentials-<hash>`, holding a copy of each Claude token so the keychain prompt is a one-time event. That copy is the only keychain item the app ever writes or deletes.
+- `~/Library/Application Support/AgentNotch/settings.json` and `live-usage.json` (quota numbers, a fetch time, and any rate-limit pause in force; no tokens).
+- A keychain item the app owns, `AgentNotch-credentials-<hash>`, holding a copy of each Claude token so the keychain prompt is a one-time event, with the source item's modification date in its comment. That copy is the only keychain item the app ever writes or deletes.
 - When you ask it to, a new empty directory for a Claude login.
 
 Tokens are never refreshed and never written back to the vendor's items. Refresh tokens rotate, and refreshing one without writing it back would sign you out of your own CLI. An expired token is reported as expired.

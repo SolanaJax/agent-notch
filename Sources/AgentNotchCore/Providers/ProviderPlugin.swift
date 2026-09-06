@@ -64,6 +64,14 @@ public protocol TranscriptFolder: Sendable {
     func finalize(sessionID: String, now: Date) -> AgentSession?
 }
 
+/// The folder of a provider that keeps no transcripts and produces its sessions
+/// through `sessions(for:context:)` instead.
+public struct EmptyTranscriptFolder: TranscriptFolder {
+    public init() {}
+    public mutating func ingest(line: String) {}
+    public func finalize(sessionID: String, now: Date) -> AgentSession? { nil }
+}
+
 public struct CredentialToken: Sendable {
     public let value: String
     /// Extra header some providers require to scope the request to an account.
@@ -98,15 +106,37 @@ public struct UsageOutcome: Sendable {
     public let note: String?
     /// The endpoint rejected the token, so the cached credential should be dropped.
     public let unauthorized: Bool
+    /// The endpoint asked for a pause. The service then backs that account off,
+    /// doubling the wait each time it happens in a row, and treats `retryAfter` as
+    /// a floor rather than an instruction: a `Retry-After: 0` taken literally would
+    /// be no pause at all.
+    public let rateLimited: Bool
+    public let retryAfter: TimeInterval?
 
-    public init(gauges: [UsageGauge], note: String? = nil, unauthorized: Bool = false) {
+    public init(gauges: [UsageGauge], note: String? = nil, unauthorized: Bool = false, rateLimited: Bool = false, retryAfter: TimeInterval? = nil) {
         self.gauges = gauges
         self.note = note
         self.unauthorized = unauthorized
+        self.rateLimited = rateLimited
+        self.retryAfter = retryAfter
     }
 
-    public static func failed(_ note: String, unauthorized: Bool = false) -> UsageOutcome {
-        UsageOutcome(gauges: [], note: note, unauthorized: unauthorized)
+    public static func failed(_ note: String, unauthorized: Bool = false, rateLimited: Bool = false, retryAfter: TimeInterval? = nil) -> UsageOutcome {
+        UsageOutcome(gauges: [], note: note, unauthorized: unauthorized, rateLimited: rateLimited, retryAfter: retryAfter)
+    }
+}
+
+/// The process behind a session, as the harness itself recorded it.
+public struct SessionProcess: Sendable, Hashable {
+    public let pid: Int32
+    /// When the harness registered the session, moments after its process started.
+    /// Compared with the kernel's start time for the pid, so a pid the system has
+    /// since handed to an unrelated process is not taken for the session's own.
+    public let startedAt: Date?
+
+    public init(pid: Int32, startedAt: Date? = nil) {
+        self.pid = pid
+        self.startedAt = startedAt
     }
 }
 
@@ -133,26 +163,38 @@ public protocol ProviderPlugin: Sendable {
     func defaultAccountHome(home: URL) -> URL?
     /// Shown on the card when no quota is available and no better reason is known.
     var quotaUnavailableText: String { get }
+    /// Whether the provider's tool is on this Mac. Decides the default for tracking
+    /// it, so a provider nobody uses does not put an empty ring on the notch; an
+    /// explicit choice in Settings wins either way. Default true.
+    func isAvailable(home: URL) -> Bool
 
     /// Every account on this machine, after settings (extra homes, names, hidden).
     func accounts(context: ProviderContext) -> [ProviderAccount]
     /// Where an account's transcripts live. Resolved and deduplicated by the scanner.
     func transcriptRoots(for account: ProviderAccount, context: ProviderContext) -> [URL]
+    /// The transcripts worth reading, for a provider that keeps an index of its own
+    /// and can name them without a directory walk. Nil, the default, means the
+    /// scanner walks the transcript roots. An empty array is a real answer.
+    func transcriptCandidates(for account: ProviderAccount, context: ProviderContext) -> [URL]?
     /// Directories whose changes should trigger a scan, beyond the transcript roots.
     func watchedDirectories(context: ProviderContext) -> [URL]
     /// Whether the scanner should skip a directory while enumerating transcripts.
     func skipsDirectory(named name: String) -> Bool
 
     func makeFolder(context: ProviderContext) -> any TranscriptFolder
+    /// Sessions the provider produces from a store that is not a transcript, such
+    /// as an editor's own database. They pass through the same attribution, process
+    /// table and settings filters as folded sessions. Default none.
+    func sessions(for account: ProviderAccount, context: ProviderContext) -> [AgentSession]
     /// Check outstanding work against the files it writes. Default: unchanged.
     func settle(_ session: AgentSession, transcript: URL, context: ProviderContext) -> AgentSession
     /// Which account a finished session belongs to. Default: the account whose
     /// project paths contain the session's working directory.
     func attributeAccount(for session: AgentSession, accounts: [ProviderAccount]) -> ProviderAccount?
-    /// The process id of each live session this account knows about, keyed by the
+    /// The process behind each live session this account knows about, keyed by the
     /// transcript's session id, when the harness records that. Default: none. Lets
     /// two sessions in one folder be told apart.
-    func sessionProcesses(for account: ProviderAccount) -> [String: Int32]
+    func sessionProcesses(for account: ProviderAccount) -> [String: SessionProcess]
 
     /// Read-only. Never refresh a token: refresh tokens rotate, and refreshing one
     /// without writing it back would sign the user out of their own CLI.
@@ -174,13 +216,16 @@ public extension ProviderPlugin {
     func defaultAccountHome(home: URL) -> URL? { nil }
     var nodeScriptMarkers: [String] { [] }
     var quotaUnavailableText: String { "This provider reports no usage counters." }
+    func isAvailable(home: URL) -> Bool { true }
 
+    func transcriptCandidates(for account: ProviderAccount, context: ProviderContext) -> [URL]? { nil }
     func watchedDirectories(context: ProviderContext) -> [URL] { [] }
     func skipsDirectory(named name: String) -> Bool { false }
 
+    func sessions(for account: ProviderAccount, context: ProviderContext) -> [AgentSession] { [] }
     func settle(_ session: AgentSession, transcript: URL, context: ProviderContext) -> AgentSession { session }
 
-    func sessionProcesses(for account: ProviderAccount) -> [String: Int32] { [:] }
+    func sessionProcesses(for account: ProviderAccount) -> [String: SessionProcess] { [:] }
 
     func attributeAccount(for session: AgentSession, accounts: [ProviderAccount]) -> ProviderAccount? {
         let cwd = session.standardizedCWD
@@ -197,14 +242,14 @@ public extension ProviderPlugin {
 
 public enum ProviderRegistry {
     /// Providers compiled into this build, in notch order.
-    public static let builtIn: [any ProviderPlugin] = [CodexProvider(), ClaudeProvider()]
+    public static let builtIn: [any ProviderPlugin] = [CodexProvider(), ClaudeProvider(), CursorProvider()]
 
     public static func plugin(_ id: String, from plugins: [any ProviderPlugin] = builtIn) -> (any ProviderPlugin)? {
         plugins.first { $0.id == id }
     }
 
-    public static func enabled(_ settings: AppSettings, from plugins: [any ProviderPlugin] = builtIn) -> [any ProviderPlugin] {
-        plugins.filter { settings.provider($0.id).enabled }
+    public static func enabled(_ settings: AppSettings, from plugins: [any ProviderPlugin] = builtIn, home: URL = FileManager.default.homeDirectoryForCurrentUser) -> [any ProviderPlugin] {
+        plugins.filter { settings.isEnabled($0, home: home) }
     }
 }
 

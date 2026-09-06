@@ -47,6 +47,68 @@ public struct CodexProvider: ProviderPlugin {
         CodexTranscriptFolder(providerID: id, thresholds: context.thresholds)
     }
 
+    // MARK: Thread index
+
+    /// Codex's own index of its threads, `state_<n>.sqlite` in the home. The newest
+    /// schema version present is used, so a Codex release that bumps the number is
+    /// picked up without a change here.
+    public static func indexFile(in home: URL) -> URL? {
+        let names = (try? FileManager.default.contentsOfDirectory(atPath: home.path)) ?? []
+        let indexed = names.compactMap { name -> (version: Int, name: String)? in
+            guard name.hasPrefix("state_"), name.hasSuffix(".sqlite"),
+                  let version = Int(name.dropFirst("state_".count).dropLast(".sqlite".count)) else { return nil }
+            return (version, name)
+        }
+        return indexed.max { $0.version < $1.version }.map { home.appending(path: $0.name) }
+    }
+
+    /// The rollouts worth reading, named by the index rather than found by walking
+    /// the sessions tree: the newest threads a person started, with archived threads
+    /// and the subagents a run spawns left out before a byte of them is read. On one
+    /// machine the tree held 269 rollouts of which 11 were a person's own; the walk
+    /// stat-ed every one on every scan. The index can trail a thread that has only
+    /// just started, so the files written today and yesterday are read as well, still
+    /// minus the ones the index knows to be archived or a subagent's. Nil when there
+    /// is no index or it cannot be opened, and the scanner walks the tree as before.
+    public func transcriptCandidates(for account: ProviderAccount, context: ProviderContext) -> [URL]? {
+        guard let index = Self.indexFile(in: account.home),
+              let rows = SQLiteReader.rows(in: index, sql: Self.threadQuery) else { return nil }
+        var listed: [URL] = []
+        var excluded = Set<String>()
+        for row in rows {
+            guard let path = row["rollout_path"] else { continue }
+            let url = URL(fileURLWithPath: (path as NSString).expandingTildeInPath).standardizedFileURL
+            if row["archived"] == "0", row["thread_source"] == "user" {
+                listed.append(url)
+            } else {
+                excluded.insert(url.path)
+            }
+        }
+        let recent = Self.recentRollouts(under: account.home.appending(path: "sessions", directoryHint: .isDirectory), now: context.now)
+        var seen = Set<String>()
+        return (Array(listed.prefix(Self.indexedThreadLimit)) + recent)
+            .filter { !excluded.contains($0.path) && seen.insert($0.path).inserted }
+    }
+
+    /// Newest first, and bounded, so a long history costs the same on every scan.
+    static let threadQuery = "select rollout_path, archived, thread_source from threads order by updated_at_ms desc limit 500"
+    static let indexedThreadLimit = 80
+
+    /// Rollouts are filed by day, `sessions/YYYY/MM/DD/`, so everything a fresh
+    /// thread could have written sits in two folders at most.
+    public static func recentRollouts(under root: URL, now: Date, calendar: Calendar = .current) -> [URL] {
+        var found: [URL] = []
+        for daysAgo in 0...1 {
+            guard let day = calendar.date(byAdding: .day, value: -daysAgo, to: now) else { continue }
+            let parts = calendar.dateComponents([.year, .month, .day], from: day)
+            guard let year = parts.year, let month = parts.month, let dayOfMonth = parts.day else { continue }
+            let folder = root.appending(path: String(format: "%04d/%02d/%02d", year, month, dayOfMonth), directoryHint: .isDirectory)
+            let entries = (try? FileManager.default.contentsOfDirectory(at: folder, includingPropertiesForKeys: nil, options: [.skipsHiddenFiles])) ?? []
+            found.append(contentsOf: entries.filter { $0.pathExtension == "jsonl" }.map { $0.standardizedFileURL })
+        }
+        return found
+    }
+
     // MARK: Credentials
 
     public func credential(for account: ProviderAccount) -> Result<CredentialToken, CredentialFailure> {
@@ -105,7 +167,7 @@ public struct CodexProvider: ProviderPlugin {
                 // CLI's own copy. Using the CLI refreshes it in place.
                 return .failed("rejected the stored token; use the CLI once", unauthorized: true)
             case 429:
-                return .failed("rate limited")
+                return .failed("rate limited", rateLimited: true, retryAfter: RetryAfter.seconds(from: http))
             default:
                 return .failed("HTTP \(http.statusCode)")
             }

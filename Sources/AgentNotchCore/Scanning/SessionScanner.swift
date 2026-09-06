@@ -34,6 +34,13 @@ public actor SessionScanner {
     /// that was running a moment ago is given the benefit of the doubt.
     private var lastExecuting: [String: Date] = [:]
 
+    /// How far a process's kernel start time may sit from the harness's record of
+    /// when its session registered. The harness registers within seconds of the
+    /// process starting, and a pid is handed on only once its first process has
+    /// exited, so a start time further off than this belongs to another process
+    /// that happens to have the same number.
+    public static let registryStartTolerance: TimeInterval = 5 * 60
+
     private struct CachedSession: Sendable {
         let modificationDate: Date
         let size: UInt64
@@ -59,7 +66,7 @@ public actor SessionScanner {
         contextWindows: [String: Int] = ModelContextWindows.defaults
     ) -> [URL] {
         var paths: [URL] = []
-        for plugin in ProviderRegistry.enabled(settings, from: plugins) {
+        for plugin in ProviderRegistry.enabled(settings, from: plugins, home: home) {
             let context = ProviderContext(settings: settings.provider(plugin.id), thresholds: settings.advanced, contextWindows: contextWindows, home: home)
             for account in plugin.accounts(context: context) {
                 paths.append(contentsOf: plugin.transcriptRoots(for: account, context: context).map(resolved))
@@ -78,6 +85,14 @@ public actor SessionScanner {
         return urls.filter { seen.insert($0.path).inserted }
     }
 
+    /// Whether a process the table lists is the one the harness recorded for a
+    /// session, and not a later process that inherited its pid. Without a start time
+    /// on either side there is nothing to compare, and the pid is trusted.
+    public static func isSameProcess(_ link: SessionProcess, _ process: AgentProcess) -> Bool {
+        guard let recorded = link.startedAt, let actual = process.startTime else { return true }
+        return abs(actual.timeIntervalSince(recorded)) < registryStartTolerance
+    }
+
     public func scan(_ input: Input) -> DashboardSnapshot {
         let now = input.now
         var seenKeys = Set<String>()
@@ -85,7 +100,7 @@ public actor SessionScanner {
         var accounts: [ProviderAccount] = []
         var cachedQuotaFetchedAt: [String: Date] = [:]
 
-        for plugin in ProviderRegistry.enabled(input.settings, from: plugins) {
+        for plugin in ProviderRegistry.enabled(input.settings, from: plugins, home: home) {
             let providerSettings = input.settings.provider(plugin.id)
             let context = ProviderContext(settings: providerSettings, thresholds: input.settings.advanced, contextWindows: input.contextWindows, home: home, now: now)
             let providerAccounts = cachedAccounts(for: plugin, context: context)
@@ -93,48 +108,52 @@ public actor SessionScanner {
             if let newest = providerAccounts.compactMap(\.fetchedAt).max() { cachedQuotaFetchedAt[plugin.id] = newest }
             let accountGauges = providerAccounts.flatMap(\.gauges)
 
-            // Exact session-to-process links, where the harness records them. Only a
-            // pid the table still lists counts; the files of exited processes linger.
-            let livePIDs = Set((input.table?.processes(for: plugin.id) ?? []).map(\.pid))
+            // Exact session-to-process links, where the harness records them. A pid
+            // counts only while the table lists it, and only when the kernel's start
+            // time for it agrees with the harness's own record: the files of exited
+            // processes linger, and the system hands a pid on to the next process.
+            let live = Dictionary((input.table?.processes(for: plugin.id) ?? []).map { ($0.pid, $0) }, uniquingKeysWith: { first, _ in first })
             var sessionProcesses: [String: (pid: Int32, account: ProviderAccount)] = [:]
             for account in providerAccounts {
-                for (sessionID, pid) in plugin.sessionProcesses(for: account) where livePIDs.contains(pid) {
-                    sessionProcesses[sessionID] = (pid, account)
+                for (sessionID, link) in plugin.sessionProcesses(for: account) {
+                    guard let process = live[link.pid], Self.isSameProcess(link, process) else { continue }
+                    sessionProcesses[sessionID] = (link.pid, account)
                 }
             }
-            let roots = Self.deduplicated(providerAccounts.flatMap { plugin.transcriptRoots(for: $0, context: context) }.map(Self.resolved))
-            for root in roots {
-                let candidates = recentJSONLFiles(in: root, plugin: plugin, limit: maximumSessions)
-                for entry in candidates { seenKeys.insert(cacheKey(plugin.id, entry.url)) }
-                for entry in candidates {
-                    guard var session = cachedSession(for: entry, plugin: plugin, context: context) else { continue }
+            for entry in candidates(for: plugin, accounts: providerAccounts, context: context) {
+                seenKeys.insert(cacheKey(plugin.id, entry.url))
+                guard var session = cachedSession(for: entry, plugin: plugin, context: context) else { continue }
+                guard providerSettings.sources.contains(session.source) else { continue }
+                let sessionID = entry.url.deletingPathExtension().lastPathComponent
+                // The harness's own record of which process runs this transcript
+                // comes first; then the running process's account; then the
+                // account's project list once the process has exited.
+                let matchingProcesses = input.table?.processes(matching: session, home: home) ?? []
+                if let exact = sessionProcesses[sessionID] {
+                    session.processIdentifier = exact.pid
+                    session.account = exact.account.name
+                } else if let owner = matchingProcesses.compactMap(\.accountHome).compactMap({ path in providerAccounts.first { $0.home.standardizedFileURL.path == path } }).first {
+                    session.account = owner.name
+                } else if matchingProcesses.contains(where: { $0.accountHome == nil }),
+                          let defaultHome = plugin.defaultAccountHome(home: home)?.standardizedFileURL.path,
+                          let owner = providerAccounts.first(where: { $0.home.standardizedFileURL.path == defaultHome }) {
+                    // A live process with the account variable unset runs under the
+                    // default home. That outranks the project lists, where several
+                    // homes can list the same folder.
+                    session.account = owner.name
+                } else if let owner = plugin.attributeAccount(for: session, accounts: providerAccounts) {
+                    session.account = owner.name
+                }
+                sessions.append(judged(session, table: input.table, context: context, accountGauges: accountGauges))
+            }
+            // Sessions the provider reads from a store of its own rather than from a
+            // transcript. They are judged the same way once they exist.
+            for account in providerAccounts {
+                for var session in plugin.sessions(for: account, context: context) {
                     guard providerSettings.sources.contains(session.source) else { continue }
-                    let sessionID = entry.url.deletingPathExtension().lastPathComponent
-                    // The harness's own record of which process runs this transcript
-                    // comes first; then the running process's account; then the
-                    // account's project list once the process has exited.
-                    let matchingProcesses = input.table?.processes(matching: session, home: home) ?? []
-                    if let exact = sessionProcesses[sessionID] {
-                        session.processIdentifier = exact.pid
-                        session.account = exact.account.name
-                    } else if let owner = matchingProcesses.compactMap(\.accountHome).compactMap({ path in providerAccounts.first { $0.home.standardizedFileURL.path == path } }).first {
-                        session.account = owner.name
-                    } else if matchingProcesses.contains(where: { $0.accountHome == nil }),
-                              let defaultHome = plugin.defaultAccountHome(home: home)?.standardizedFileURL.path,
-                              let owner = providerAccounts.first(where: { $0.home.standardizedFileURL.path == defaultHome }) {
-                        // A live process with the account variable unset runs under the
-                        // default home. That outranks the project lists, where several
-                        // homes can list the same folder.
-                        session.account = owner.name
-                    } else if let owner = plugin.attributeAccount(for: session, accounts: providerAccounts) {
-                        session.account = owner.name
-                    }
-                    if let table = input.table {
-                        session = table.apply(to: session, home: home)
-                        session = holdRecentlyExecuting(session, table: table, now: context.now, grace: context.thresholds.executingGrace)
-                    }
-                    if !accountGauges.isEmpty { session.gauges = accountGauges + session.gauges }
-                    sessions.append(session)
+                    if session.account == nil { session.account = account.name }
+                    guard let aged = refreshedState(session, now: now, thresholds: context.thresholds) else { continue }
+                    sessions.append(judged(aged, table: input.table, context: context, accountGauges: accountGauges))
                 }
             }
         }
@@ -156,6 +175,16 @@ public actor SessionScanner {
         )
     }
 
+    private func judged(_ session: AgentSession, table: ProcessTable?, context: ProviderContext, accountGauges: [UsageGauge]) -> AgentSession {
+        var session = session
+        if let table {
+            session = table.apply(to: session, home: home)
+            session = holdRecentlyExecuting(session, table: table, now: context.now, grace: context.thresholds.executingGrace)
+        }
+        if !accountGauges.isEmpty { session.gauges = accountGauges + session.gauges }
+        return session
+    }
+
     private func cachedAccounts(for plugin: any ProviderPlugin, context: ProviderContext) -> [ProviderAccount] {
         let key = "\(context.settings.extraHomes)|\(context.settings.accountNames)|\(context.settings.hiddenAccounts.sorted())"
         if let cached = accountCache[plugin.id], cached.key == key, context.now.timeIntervalSince(cached.readAt) < 60 {
@@ -172,12 +201,41 @@ public actor SessionScanner {
 
     private struct Candidate { let url: URL; let modified: Date; let size: UInt64 }
 
+    /// The transcripts to fold this scan, newest first. A provider with an index of
+    /// its own names them; otherwise the transcript roots are walked. Roots are
+    /// walked once even when several logins share one through a symlink.
+    private func candidates(for plugin: any ProviderPlugin, accounts: [ProviderAccount], context: ProviderContext) -> [Candidate] {
+        var found: [Candidate] = []
+        var seenPaths = Set<String>()
+        var walkedRoots = Set<String>()
+        for account in accounts {
+            if let listed = plugin.transcriptCandidates(for: account, context: context) {
+                for url in listed.map(Self.resolved) where seenPaths.insert(url.path).inserted {
+                    if let candidate = candidate(at: url) { found.append(candidate) }
+                }
+                continue
+            }
+            for root in plugin.transcriptRoots(for: account, context: context).map(Self.resolved) where walkedRoots.insert(root.path).inserted {
+                for candidate in recentJSONLFiles(in: root, plugin: plugin, limit: maximumSessions) where seenPaths.insert(candidate.url.path).inserted {
+                    found.append(candidate)
+                }
+            }
+        }
+        return found.sorted { $0.modified > $1.modified }
+    }
+
+    private static let candidateKeys: Set<URLResourceKey> = [.contentModificationDateKey, .isRegularFileKey, .fileSizeKey, .isDirectoryKey]
+
+    private func candidate(at url: URL) -> Candidate? {
+        guard let values = try? url.resourceValues(forKeys: Self.candidateKeys), values.isRegularFile == true else { return nil }
+        return Candidate(url: url, modified: values.contentModificationDate ?? .distantPast, size: UInt64(values.fileSize ?? 0))
+    }
+
     private func recentJSONLFiles(in root: URL, plugin: any ProviderPlugin, limit: Int) -> [Candidate] {
-        let keys: Set<URLResourceKey> = [.contentModificationDateKey, .isRegularFileKey, .fileSizeKey, .isDirectoryKey]
-        guard let enumerator = fileManager.enumerator(at: root, includingPropertiesForKeys: Array(keys), options: [.skipsHiddenFiles]) else { return [] }
+        guard let enumerator = fileManager.enumerator(at: root, includingPropertiesForKeys: Array(Self.candidateKeys), options: [.skipsHiddenFiles]) else { return [] }
         var candidates: [Candidate] = []
         for case let url as URL in enumerator {
-            let values = try? url.resourceValues(forKeys: keys)
+            let values = try? url.resourceValues(forKeys: Self.candidateKeys)
             // Providers can skip whole directories (Claude's `subagents`), which saves
             // a stat per file for hundreds of files the walk would only discard.
             if values?.isDirectory == true, plugin.skipsDirectory(named: url.lastPathComponent) {

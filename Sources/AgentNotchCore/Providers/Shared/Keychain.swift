@@ -61,11 +61,60 @@ public enum Keychain {
         return silent
     }
 
+    /// When another application last wrote an item, without reading what is inside.
+    ///
+    /// The access list on an item guards its data, not its attributes: a query that
+    /// asks for attributes alone is answered from the item's metadata and never
+    /// raises the access dialog, where one asking for data may. So this can be asked
+    /// on every refresh, and the read that could interrupt someone happens only when
+    /// this says the item has actually changed. Nil when there is no such item, or
+    /// the keychain would not say.
+    public static func modificationDate(service: String) -> Date? {
+        withoutInteraction {
+            for account in [NSUserName(), nil] {
+                var query = markedSilent([
+                    kSecClass as String: kSecClassGenericPassword,
+                    kSecAttrService as String: service,
+                    kSecReturnAttributes as String: true,
+                    kSecMatchLimit as String: kSecMatchLimitOne
+                ])
+                if let account { query[kSecAttrAccount as String] = account }
+                var item: CFTypeRef?
+                guard SecItemCopyMatching(query as CFDictionary, &item) == errSecSuccess,
+                      let attributes = item as? [String: Any] else { continue }
+                return attributes[kSecAttrModificationDate as String] as? Date
+            }
+            return nil
+        }
+    }
+
+    /// An item this app wrote: its data and the note it was filed with.
+    public struct OwnItem: Sendable {
+        public let data: Data
+        /// Free text this app stored beside the data; it records which version of
+        /// the source item the copy was taken from.
+        public let comment: String?
+    }
+
+    /// Reads an item this app owns, silently. An app reads its own items without a
+    /// dialog, which is the point of keeping the copy.
+    public static func readOwnItem(service: String) -> OwnItem? {
+        withoutInteraction {
+            var query = markedSilent(self.query(service: service))
+            query[kSecReturnAttributes as String] = true
+            var item: CFTypeRef?
+            guard SecItemCopyMatching(query as CFDictionary, &item) == errSecSuccess,
+                  let attributes = item as? [String: Any],
+                  let data = attributes[kSecValueData as String] as? Data else { return nil }
+            return OwnItem(data: data, comment: attributes[kSecAttrComment as String] as? String)
+        }
+    }
+
     /// Replaces an item this app owns, silently. Removed and recreated rather than
     /// updated: an item created by this binary lists this binary in its partition
     /// list, whereas updating one made by an earlier build would need the very
     /// dialog the copy exists to avoid. If the keychain refuses, nothing is written.
-    public static func replaceOwnItem(service: String, label: String, data: Data) {
+    public static func replaceOwnItem(service: String, label: String, data: Data, comment: String? = nil) {
         withoutInteraction {
             let identity = markedSilent([
                 kSecClass as String: kSecClassGenericPassword,
@@ -77,6 +126,7 @@ public enum Keychain {
             insert[kSecValueData as String] = data
             insert[kSecAttrAccessible as String] = kSecAttrAccessibleAfterFirstUnlock
             insert[kSecAttrLabel as String] = label
+            if let comment { insert[kSecAttrComment as String] = comment }
             SecItemAdd(insert as CFDictionary, nil)
         }
     }
@@ -105,17 +155,27 @@ public enum Keychain {
         return trimmed
     }
 
-    /// The `exp` claim of a JWT, readable without verifying the signature.
-    public static func jwtExpiry(_ token: String) -> Date? {
+    /// The claims of a JWT, readable without verifying the signature. Nothing here
+    /// is authorised by them; they only label and date a token another tool issued.
+    public static func jwtClaims(_ token: String) -> [String: Any]? {
         let parts = token.split(separator: ".")
         guard parts.count >= 2 else { return nil }
         var payload = String(parts[1])
             .replacingOccurrences(of: "-", with: "+")
             .replacingOccurrences(of: "_", with: "/")
         payload += String(repeating: "=", count: (4 - payload.count % 4) % 4)
-        guard let data = Data(base64Encoded: payload),
-              let claims = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-              let exp = JSON.number(claims["exp"]) else { return nil }
+        guard let data = Data(base64Encoded: payload) else { return nil }
+        return try? JSONSerialization.jsonObject(with: data) as? [String: Any]
+    }
+
+    /// The `exp` claim of a JWT.
+    public static func jwtExpiry(_ token: String) -> Date? {
+        guard let exp = JSON.number(jwtClaims(token)?["exp"]) else { return nil }
         return Date(timeIntervalSince1970: exp)
+    }
+
+    /// The `sub` claim of a JWT: whose token it is.
+    public static func jwtSubject(_ token: String) -> String? {
+        JSON.string(jwtClaims(token)?["sub"])
     }
 }

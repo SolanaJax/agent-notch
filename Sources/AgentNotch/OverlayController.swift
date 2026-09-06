@@ -26,6 +26,9 @@ final class OverlayController: ObservableObject {
     @Published private(set) var providers: [any ProviderPlugin] = []
     /// Where the notice's tail points along its top edge, in the menu bar placement.
     @Published private(set) var toastTailRatio: CGFloat = 0.5
+    /// The display's own notch on the screen the top-edge bar hangs from, when that
+    /// placement is chosen and the display has one. Nil otherwise.
+    @Published private(set) var hardwareNotch: CGSize?
 
     let settingsModel: SettingsModel
     var settings: AppSettings { settingsModel.settings }
@@ -33,6 +36,18 @@ final class OverlayController: ObservableObject {
     /// Which side a card's tail is on for the current placement.
     var tail: TailSide { TailSide(placement) }
     private var isMenuBar: Bool { placement == .menuBar }
+    private var isTop: Bool { placement == .top }
+
+    /// Length of the top-edge bar: room for the rings, and never narrower than the
+    /// display's notch plus a corner each side, so the bar reads as that notch grown
+    /// rather than as a tab hanging under it.
+    var topLength: CGFloat {
+        NotchMetrics.length(count: providers.count, minimum: (hardwareNotch?.width ?? 0) + 2 * NotchMetrics.cornerRadius)
+    }
+
+    /// Depth of the top-edge bar: the hardware notch's band, which is a hole in the
+    /// screen and holds nothing, then the rings below it.
+    var topDepth: CGFloat { (hardwareNotch?.height ?? 0) + NotchMetrics.depth }
 
     private let scanner: SessionScanner
     private let liveUsage: LiveUsageService
@@ -74,8 +89,20 @@ final class OverlayController: ObservableObject {
     private var scanGeneration = 0
     private var firstScanDone = false
 
-    private var notchSize: NSSize { NSSize(width: NotchMetrics.width, height: NotchMetrics.height(count: providers.count)) }
-    private var hiddenNotchSize: NSSize { NSSize(width: NotchMetrics.hiddenWidth, height: NotchMetrics.height(count: providers.count)) }
+    private var notchSize: NSSize {
+        isTop
+            ? NSSize(width: topLength, height: topDepth)
+            : NSSize(width: NotchMetrics.width, height: NotchMetrics.height(count: providers.count))
+    }
+
+    /// The hotspot the notch folds to. On a side edge a thin strip the slab's height.
+    /// On the top edge the hardware notch itself, which is invisible because it is a
+    /// hole, plus a strip below it for the pointer to find; on a display without a
+    /// notch, the strip alone, under the menu bar.
+    private var hiddenNotchSize: NSSize {
+        guard isTop else { return NSSize(width: NotchMetrics.hiddenWidth, height: NotchMetrics.height(count: providers.count)) }
+        return NSSize(width: hardwareNotch?.width ?? topLength, height: (hardwareNotch?.height ?? 0) + NotchMetrics.hiddenWidth)
+    }
     private let popoutSize = NSSize(width: PopoutMetrics.width, height: PopoutMetrics.maximumHeight)
     private let completionSize = NSSize(width: ToastMetrics.width, height: ToastMetrics.height + ToastMetrics.tailAllowance)
     private let welcomeSize = NSSize(width: WelcomeMetrics.width, height: WelcomeMetrics.height + WelcomeMetrics.tailAllowance)
@@ -145,6 +172,14 @@ final class OverlayController: ObservableObject {
         // again from the new geometry.
         NotificationCenter.default.addObserver(forName: NSApplication.didChangeScreenParametersNotification, object: nil, queue: .main) { [weak self] _ in
             Task { @MainActor in self?.screenParametersChanged() }
+        }
+        // Sleep stops every clock this app keeps. Waking is the one moment the
+        // process table, the window list and the meters are all certain to be stale,
+        // so each is asked again at once instead of on its own timer, which could
+        // leave a session that died overnight on the card for another twenty seconds
+        // and the quota an hour out of date for five minutes.
+        NSWorkspace.shared.notificationCenter.addObserver(forName: NSWorkspace.didWakeNotification, object: nil, queue: .main) { [weak self] _ in
+            Task { @MainActor in self?.wokeFromSleep() }
         }
 
         refresh()
@@ -413,6 +448,16 @@ final class OverlayController: ObservableObject {
         }
     }
 
+    /// Everything cached is suspect after sleep: windows, the Dock, the directories
+    /// worth watching, and the meters. A pause an endpoint asked for still stands.
+    private func wokeFromSleep() {
+        windowCache = nil
+        lastWatchCheck = .distantPast
+        lastDockCheck = .distantPast
+        refresh()
+        refreshLiveUsage(minimumInterval: 0)
+    }
+
     private func screenParametersChanged() {
         windowCache = nil
         positionNotch()
@@ -566,6 +611,8 @@ final class OverlayController: ObservableObject {
                 frame.origin = CGPoint(x: visible.minX + NotchMetrics.width + 24, y: visible.midY - size.height / 2)
             case .right:
                 frame.origin = CGPoint(x: visible.maxX - NotchMetrics.width - 24 - size.width, y: visible.midY - size.height / 2)
+            case .top:
+                frame.origin = CGPoint(x: screen.frame.midX - size.width / 2, y: topEdge(of: screen) - topDepth - 24 - size.height)
             case .menuBar:
                 frame.origin = CGPoint(x: visible.maxX - 24 - size.width, y: visible.maxY - 24 - size.height)
             }
@@ -767,7 +814,7 @@ final class OverlayController: ObservableObject {
     }
 
     private func makePanel(size: NSSize) -> NSPanel {
-        let panel = NSPanel(
+        let panel = PlacedPanel(
             contentRect: NSRect(origin: .zero, size: size),
             styleMask: [.borderless, .nonactivatingPanel],
             backing: .buffered,
@@ -803,17 +850,43 @@ final class OverlayController: ObservableObject {
         return min(max(center, visible.minY + half), visible.maxY - half)
     }
 
+    /// Where the top-edge bar hangs from. The screen's own top on a display with a
+    /// notch, so the bar grows out of it; the bottom of the menu bar elsewhere, where
+    /// covering the menu bar would buy nothing.
+    private func topEdge(of screen: NSScreen) -> CGFloat {
+        hardwareNotch == nil ? screen.visibleFrame.maxY : screen.frame.maxY
+    }
+
     private func positionNotch() {
-        guard let notchPanel, let screen, !isMenuBar else { return }
+        guard let notchPanel, let screen, placement.isEdge else { return }
         let visible = screen.visibleFrame
+        // Read on every placement, not cached: the panel can move to a display with
+        // a different top, and the geometry is a few property reads.
+        let notch = isTop ? screen.hardwareNotch : nil
+        if hardwareNotch != notch { hardwareNotch = notch }
         let size = notchVisible ? notchSize : hiddenNotchSize
-        let frame = NSRect(
-            x: placement == .right ? visible.maxX - size.width : visible.minX,
-            y: notchCenterY(in: visible) - size.height / 2,
-            width: size.width,
-            height: size.height
-        )
+        let frame: NSRect
+        if isTop {
+            frame = NSRect(x: (screen.frame.midX - size.width / 2).rounded(), y: topEdge(of: screen) - size.height, width: size.width, height: size.height)
+        } else {
+            frame = NSRect(
+                x: placement == .right ? visible.maxX - size.width : visible.minX,
+                y: notchCenterY(in: visible) - size.height / 2,
+                width: size.width,
+                height: size.height
+            )
+        }
         set(notchPanel, frame: frame)
+    }
+
+    /// The screen point a ring's centre sits at on the top-edge bar, whether or not
+    /// the bar is showing, so cards and notices anchor to the same spot either way.
+    private func topRingCenter(index: Int, on screen: NSScreen) -> CGPoint {
+        let left = (screen.frame.midX - topLength / 2).rounded()
+        return CGPoint(
+            x: left + NotchMetrics.gaugeCenterX(index: index, count: providers.count, length: topLength),
+            y: topEdge(of: screen) - topDepth
+        )
     }
 
     private func positionPopout(for providerID: String) {
@@ -830,6 +903,13 @@ final class OverlayController: ObservableObject {
             let y = min(anchor.minY, visible.maxY) - size.height - 2
             popoutTailRatio = min(max((anchor.midX - x) / size.width, 0), 1)
             target = NSRect(x: x, y: y, width: size.width, height: size.height)
+        } else if isTop {
+            // Below the bar, centred on the ring, kept on screen; the tail points up at it.
+            let index = providers.firstIndex { $0.id == providerID } ?? 0
+            let anchor = topRingCenter(index: index, on: screen)
+            let x = min(max(anchor.x - size.width / 2, visible.minX + 8), visible.maxX - size.width - 8)
+            popoutTailRatio = min(max((anchor.x - x) / size.width, 0), 1)
+            target = NSRect(x: x, y: anchor.y - 2 - size.height, width: size.width, height: size.height)
         } else {
             let index = providers.firstIndex { $0.id == providerID } ?? 0
             // Anchor from the screen rather than the notch panel's frame, which changes
@@ -880,6 +960,17 @@ final class OverlayController: ObservableObject {
             set(completionPanel, frame: NSRect(x: x, y: min(anchor.minY, visible.maxY) - size.height - 2, width: size.width, height: size.height))
             return
         }
+        if isTop {
+            // Under the provider's ring on the bar, clear of an open card, tail up.
+            let index = providers.firstIndex { $0.id == notice.session.providerID } ?? 0
+            let anchor = topRingCenter(index: index, on: screen)
+            var top = anchor.y - 2
+            if let popoutPanel, popoutPanel.isVisible { top = min(top, popoutPanel.frame.minY - Self.completionGap) }
+            let x = min(max(anchor.x - size.width / 2, visible.minX + 8), visible.maxX - size.width - 8)
+            toastTailRatio = min(max((anchor.x - x) / size.width, 0), 1)
+            set(completionPanel, frame: NSRect(x: x, y: max(top - size.height, visible.minY + 10), width: size.width, height: size.height))
+            return
+        }
         let x: CGFloat
         if placement == .left {
             var leading = visible.minX + 10
@@ -895,11 +986,17 @@ final class OverlayController: ObservableObject {
         set(completionPanel, frame: NSRect(x: x, y: notchCenterY(in: visible) - size.height / 2, width: size.width, height: size.height))
     }
 
-    /// Beside the revealed notch, tail toward it, centred on its height.
+    /// Beside the revealed notch, tail toward it, centred on its height; below the
+    /// bar on the top edge, tail up.
     private func positionWelcome() {
-        guard let welcomePanel, let notchPanel, let screen, !isMenuBar else { return }
+        guard let welcomePanel, let notchPanel, let screen, placement.isEdge else { return }
         let visible = screen.visibleFrame
         let size = WelcomeMetrics.size(tail: tail)
+        if isTop {
+            let x = min(max(screen.frame.midX - size.width / 2, visible.minX + 10), visible.maxX - size.width - 10)
+            set(welcomePanel, frame: NSRect(x: x, y: topEdge(of: screen) - topDepth - Self.completionGap - size.height, width: size.width, height: size.height))
+            return
+        }
         let x = placement == .left
             ? min(notchPanel.frame.maxX + Self.completionGap, visible.maxX - size.width - 10)
             : max(notchPanel.frame.minX - Self.completionGap - size.width, visible.minX + 10)
@@ -915,6 +1012,17 @@ final class OverlayController: ObservableObject {
     private func set(_ panel: NSPanel, frame: NSRect) {
         panel.setFrame(frame, display: true)
     }
+}
+
+/// A panel that sits exactly where the controller puts it. AppKit's default
+/// constraint keeps a window's top below the menu bar, which is right for a
+/// document window and wrong for the top-edge bar: measured on a notched display,
+/// a frame set at the screen's own top landed 34 points lower, under the menu bar,
+/// so the bar sat beneath the hardware notch instead of growing out of it. Every
+/// panel this makes is placed to the point and never dragged, so nothing is lost
+/// by trusting the frame as given.
+final class PlacedPanel: NSPanel {
+    override func constrainFrameRect(_ frameRect: NSRect, to screen: NSScreen?) -> NSRect { frameRect }
 }
 
 /// A hosting view whose window can be dragged from one declared region.

@@ -6,9 +6,9 @@ A provider is one folder under `Sources/AgentNotchCore/Providers/` and one line 
 
 1. Create `Sources/AgentNotchCore/Providers/<Name>/`.
 2. Write a type conforming to `ProviderPlugin` (see below). Copy `Codex/CodexProvider.swift` as the simpler starting point; copy `Claude/` if the provider runs subagents or background commands and you need a `settle` step.
-3. Write a `TranscriptFolder`: a value type with `ingest(line:)` and `finalize(sessionID:now:)`. It must tolerate malformed lines, records out of order, and re-folding a record it has already seen.
+3. Write a `TranscriptFolder`: a value type with `ingest(line:)` and `finalize(sessionID:now:)`. It must tolerate malformed lines, records out of order, and re-folding a record it has already seen. A provider whose state is not a transcript returns `EmptyTranscriptFolder()`, no transcript roots, and produces its sessions in `sessions(for:context:)`; `Cursor/` is the example, reading an editor's SQLite store through `SQLiteReader`. A provider with an index of its own can name the files worth reading in `transcriptCandidates`, as `Codex/` does.
 4. Read the credential read-only. Never refresh a token.
-5. Map the usage response to `UsageGauge` values. Use `quota` as the id of the session window and `quota-weekly` for the weekly one, so the notch picks the right ring.
+5. Map the usage response to `UsageGauge` values. Use `quota` as the id of the session window and `quota-weekly` for the weekly one, so the notch picks the right ring. On a 429 return `.failed(_, rateLimited: true, retryAfter:)` with the `Retry-After` header through `RetryAfter.seconds(from:)`; the usage service pauses that account and doubles the pause per repeat.
 6. Give the process names the provider runs under, so the process table can see it. If a running process carries its account home in an environment variable, name it in `accountEnvironmentVariable`.
 7. Add a glyph as normalised path data (below) and a trademark note in the file header.
 8. Add fixtures under `Tests/Fixtures/<id>/`: a working session, a finished one, a terminal one, a malformed line. Add checks to `Sources/agentnotch-selftest/main.swift`.
@@ -28,16 +28,19 @@ public protocol ProviderPlugin: Sendable {
     var accountEnvironmentVariable: String? { get }   // default nil
     func defaultAccountHome(home: URL) -> URL?        // default nil: the home a process with that variable unset runs under
     var quotaUnavailableText: String { get }          // default provided
+    func isAvailable(home: URL) -> Bool               // default true: whether the tool is installed, which sets the tracking default
 
     func accounts(context: ProviderContext) -> [ProviderAccount]
     func transcriptRoots(for account: ProviderAccount, context: ProviderContext) -> [URL]
+    func transcriptCandidates(for account: ProviderAccount, context: ProviderContext) -> [URL]?   // default nil: let the scanner walk the roots
     func watchedDirectories(context: ProviderContext) -> [URL]      // default []
     func skipsDirectory(named name: String) -> Bool                 // default false
 
     func makeFolder(context: ProviderContext) -> any TranscriptFolder
+    func sessions(for account: ProviderAccount, context: ProviderContext) -> [AgentSession]   // default []: sessions from a store that is not a transcript
     func settle(_ session: AgentSession, transcript: URL, context: ProviderContext) -> AgentSession   // default: unchanged
     func attributeAccount(for session: AgentSession, accounts: [ProviderAccount]) -> ProviderAccount? // default: project paths, else the only account
-    func sessionProcesses(for account: ProviderAccount) -> [String: Int32]   // default [:]: session id to pid, when the harness records it
+    func sessionProcesses(for account: ProviderAccount) -> [String: SessionProcess]   // default [:]: session id to pid and start, when the harness records it
 
     func credential(for account: ProviderAccount) -> Result<CredentialToken, CredentialFailure>      // default: not signed in
     func discardCachedCredential(for account: ProviderAccount)                                       // default: nothing

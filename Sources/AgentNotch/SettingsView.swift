@@ -123,8 +123,10 @@ private struct ProviderSection: View {
     @ObservedObject var settings: SettingsModel
     @State private var showingNewAccount = false
 
+    /// Reads the effective choice: until the person decides, a provider is tracked
+    /// when its tool is installed. Toggling records an explicit choice.
     private var enabled: Binding<Bool> {
-        Binding(get: { settings.settings.provider(plugin.id).enabled }, set: { on in settings.settings.update(plugin.id) { $0.enabled = on } })
+        Binding(get: { settings.settings.isEnabled(plugin) }, set: { on in settings.settings.update(plugin.id) { $0.enabled = on } })
     }
 
     private func source(_ source: SessionSource) -> Binding<Bool> {
@@ -357,7 +359,19 @@ private struct Snippet: View {
 private struct AppearanceTab: View {
     @ObservedObject var settings: SettingsModel
 
-    private var isEdge: Bool { settings.settings.notch.placement != .menuBar }
+    private var placement: NotchPlacement { settings.settings.notch.placement }
+    private var isEdge: Bool { placement.isEdge }
+
+    private var placementText: String {
+        switch placement {
+        case .left, .right:
+            return "A slab on the screen edge with one ring per provider. Hover the edge to reveal it; hover a ring for its card."
+        case .top:
+            return "A bar across the top of the screen, rings side by side. On a Mac with a notch it grows out of the notch itself; hover just below it to reveal it. Elsewhere it hangs from the menu bar."
+        case .menuBar:
+            return "One menu bar item per provider, with the same ring. Click an item for its card; right-click for the controls."
+        }
+    }
 
     var body: some View {
         Form {
@@ -365,27 +379,28 @@ private struct AppearanceTab: View {
                 Picker("Show the notch", selection: $settings.settings.notch.placement) {
                     Text("Left edge").tag(NotchPlacement.left)
                     Text("Right edge").tag(NotchPlacement.right)
+                    Text("Top edge").tag(NotchPlacement.top)
                     Text("Menu bar").tag(NotchPlacement.menuBar)
                 }
                 .pickerStyle(.segmented)
-                Text(isEdge
-                    ? "A slab on the screen edge with one ring per provider. Hover the edge to reveal it; hover a ring for its card."
-                    : "One menu bar item per provider, with the same ring. Click an item for its card; right-click for the controls.")
+                Text(placementText)
                     .font(.callout).foregroundStyle(.secondary)
             }
             if isEdge {
-                Section("Edge notch") {
-                    VerticalPositionControl(value: $settings.settings.notch.verticalPosition)
+                Section(placement.isHorizontal ? "Top bar" : "Edge notch") {
+                    if !placement.isHorizontal {
+                        VerticalPositionControl(value: $settings.settings.notch.verticalPosition)
+                    }
                     Toggle("Match the Dock's size", isOn: $settings.settings.notch.followDock)
                     HStack {
-                        Text("Width")
+                        Text(placement.isHorizontal ? "Ring size" : "Width")
                         Slider(value: $settings.settings.notch.width, in: 40...120, step: 2)
                         Text("\(Int(settings.settings.notch.width)) pt").monospacedDigit().frame(width: 48, alignment: .trailing)
                     }
                     .disabled(settings.settings.notch.followDock)
                     Text(settings.settings.notch.followDock
-                        ? "The width follows the Dock. Turn matching off to adjust it from there."
-                        : "Turn matching on to reset the width to the Dock's.")
+                        ? (placement.isHorizontal ? "The rings are sized from the Dock's icons. Turn matching off to size them from here." : "The width follows the Dock. Turn matching off to adjust it from there.")
+                        : "Turn matching on to reset the size to the Dock's.")
                         .font(.callout).foregroundStyle(.secondary)
                 }
             } else {

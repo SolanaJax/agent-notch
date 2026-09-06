@@ -16,17 +16,17 @@ Open the window from the right-click menu on any part of the overlay, or from th
 
 ## Providers
 
-One block per provider, under `providers.<id>`. The ids are `claude` and `codex`.
+One block per provider, under `providers.<id>`. The ids are `claude`, `codex` and `cursor`.
 
 | Setting | Key | Default | Effect |
 |---|---|---|---|
-| Track | `enabled` | `true` | Off removes the provider's ring, card, and sessions. |
+| Track | `enabled` | unset | Off removes the provider's ring, card, and sessions. Left unset, a provider is tracked when its tool is on this Mac: Claude and Codex always, Cursor when Cursor is installed or its store was written in the last week. The window shows the effective choice; toggling records it. |
 | Show sessions from | `sources` | `["editor","terminal"]` | Which session sources are listed. `unknown` covers SDK runs and entry points this build does not recognise. |
 | Logins: added folders | `extraHomes` | `[]` | Home directories beyond the ones discovery finds. Absolute paths; `~` is expanded. |
 | Logins: names | `accountNames` | `{}` | Display name per home path. |
 | Logins: hidden | `hiddenAccounts` | `[]` | Home paths left out of the notch and cards. |
 
-Discovery finds `~/.claude` (config at `~/.claude.json`), every `~/.claude-<name>` directory that holds a `.claude.json` or a `projects` directory, and `~/.codex` or `$CODEX_HOME`. A running agent whose `CLAUDE_CONFIG_DIR` or `CODEX_HOME` points somewhere not yet known is not attributed until that home is added here. See [logins.md](logins.md).
+Discovery finds `~/.claude` (config at `~/.claude.json`), every `~/.claude-<name>` directory that holds a `.claude.json` or a `projects` directory, `~/.codex` or `$CODEX_HOME`, and Cursor's `User` directory under Application Support, whose store holds the editor's own session. A second Cursor profile or install is another `User` directory, added as a login. A running agent whose `CLAUDE_CONFIG_DIR` or `CODEX_HOME` points somewhere not yet known is not attributed until that home is added here. See [logins.md](logins.md).
 
 **New login…** creates `~/.claude-<name>` and shows the sign-in steps; the sheet reports when the login lands. Each login keeps its own subscription, default model, and instructions, and its meters are never merged with another login's. Running one per VS Code profile or terminal profile is covered in [logins.md](logins.md).
 
@@ -34,10 +34,10 @@ Discovery finds `~/.claude` (config at `~/.claude.json`), every `~/.claude-<name
 
 | Setting | Key | Default | Effect |
 |---|---|---|---|
-| Show the notch | `notch.placement` | `"left"` | `"left"`, `"right"`, or `"menuBar"`. Cards, tails, and notices follow. In the menu bar there is one status item per enabled provider; a left click opens its card below the item, a right click opens the controls. |
-| Vertical position | `notch.verticalPosition` | `0.5` | Edge placements. Where the notch's centre sits: 0 is the top of the visible screen, 1 the bottom, clamped so the notch stays on screen. The window offers Top, Middle and Bottom presets and a 1% stepper. |
-| Match the Dock's size | `notch.followDock` | `true` | Edge placements. Thickness follows the Dock, re-read every five seconds. |
-| Width | `notch.width` | `62` | Edge placements. Thickness in points when not following the Dock. 40 to 120. |
+| Show the notch | `notch.placement` | `"left"` | `"left"`, `"right"`, `"top"`, or `"menuBar"`. Cards, tails, and notices follow. On the top edge the rings run side by side in a bar centred on the screen; on a Mac with a notch of its own the bar grows out of that notch, and at rest it is that notch, with a thin strip below it that wakes it. In the menu bar there is one status item per enabled provider; a left click opens its card below the item, a right click opens the controls. |
+| Vertical position | `notch.verticalPosition` | `0.5` | Left and right edges. Where the notch's centre sits: 0 is the top of the visible screen, 1 the bottom, clamped so the notch stays on screen. The window offers Top, Middle and Bottom presets and a 1% stepper. |
+| Match the Dock's size | `notch.followDock` | `true` | Edge placements. The slab's thickness, or on the top edge the ring size, follows the Dock, re-read every five seconds. |
+| Width | `notch.width` | `62` | Edge placements. Thickness, or ring size on the top edge, in points when not following the Dock. 40 to 120. |
 | Show the numbers beside each ring | `notch.menuBarPercentage` | `true` | Menu bar placement. One percentage, or one number per login when there are two. |
 
 ## Apps

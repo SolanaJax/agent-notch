@@ -93,23 +93,36 @@ public struct DashboardSnapshot: Sendable {
             ?? providerSessions.first
     }
 
-    /// One row per open workspace and source, working ones first, then newest. A
-    /// workspace usually has many transcripts (resumed sessions, separate runs); only
-    /// the most recent one represents it, otherwise a single project fills the list.
-    /// An editor session and a terminal session in the same folder are two rows.
+    /// One row per open session, working ones first, then newest. A session with a
+    /// known process is its own row, so two agents in one folder are two rows. A
+    /// session with no process is one row per workspace and source: a workspace
+    /// usually has many transcripts (resumed sessions, separate runs), only the most
+    /// recent represents it, and none of them is listed beside a live process in the
+    /// same folder, which is the newer evidence of what is open there. An editor
+    /// session and a terminal session in the same folder are two rows.
     /// An idle session drops off once it has been silent for `openSessionHorizon`;
     /// one that is working, or waiting for the user, is listed however old it is.
     public func openSessions(for providerID: String, now: Date = .now) -> [AgentSession] {
-        var seen = Set<String>()
-        return sessions(for: providerID)
+        let open = sessions(for: providerID)
             .filter { $0.state != .idle || now.timeIntervalSince($0.lastActive) < openSessionHorizon }
             .sorted { $0.lastActive > $1.lastActive }
-            .filter { seen.insert("\($0.source.rawValue):\($0.standardizedCWD)").inserted }
+        let claimed = Set(open.filter { $0.processIdentifier != nil }.map(Self.workspaceKey))
+        var seen = Set<String>()
+        return open
+            .filter { session in
+                if let pid = session.processIdentifier { return seen.insert("pid:\(pid)").inserted }
+                let key = Self.workspaceKey(session)
+                return !claimed.contains(key) && seen.insert(key).inserted
+            }
             .sorted { lhs, rhs in
                 let lhsBusy = lhs.state != .idle
                 let rhsBusy = rhs.state != .idle
                 return lhsBusy != rhsBusy ? lhsBusy : lhs.lastActive > rhs.lastActive
             }
+    }
+
+    private static func workspaceKey(_ session: AgentSession) -> String {
+        "\(session.source.rawValue):\(session.standardizedCWD)"
     }
 
     public func gauges(for providerID: String) -> [UsageGauge] {

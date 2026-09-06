@@ -1,6 +1,7 @@
 import AgentNotchCore
 import Darwin
 import Foundation
+import SQLite3
 
 // Framework-free checks against the fixtures in Tests/Fixtures. Runs with the
 // Command Line Tools alone: `swift run agentnotch-selftest Tests/Fixtures`.
@@ -18,7 +19,7 @@ if CommandLine.arguments[1] == "--inspect" {
     let table = ProcessTable.read(plugins: plugins)
     print("Process table: \(table?.processes.count ?? -1) agent process(es)")
     for process in table?.processes ?? [] {
-        print("  \(process.providerID) pid \(process.pid) ppid \(process.parentPID) cwd \(process.workingDirectory) tty \(process.tty ?? "-") account \(process.accountHome ?? "-")\(process.isExecuting ? " [shell child]" : "")")
+        print("  \(process.providerID) pid \(process.pid) ppid \(process.parentPID) cwd \(process.workingDirectory) tty \(process.tty ?? "-") account \(process.accountHome ?? "-") started \(process.startTime?.relativeAgentDescription ?? "-")\(process.isExecuting ? " [shell child]" : "")")
     }
     let scanner = SessionScanner(plugins: plugins)
     // Top-level code runs on the main actor, so the scan runs detached and the main
@@ -525,10 +526,10 @@ let decoded = try? JSONDecoder().decode(AppSettings.self, from: Data(#"{"notch":
 expect(decoded?.notch.placement == .right, "A partial settings file decodes the keys it has")
 expect(decoded?.notch.verticalPosition == 0.5, "Missing settings keys take their defaults")
 expect(decoded?.provider("claude").sources == [.terminal], "Provider sources decode")
-expect(decoded?.provider("codex").enabled == true, "A provider absent from the file is enabled with defaults")
+expect(decoded?.isEnabled(CodexProvider()) == true, "A provider absent from the file is enabled with defaults")
 expect(decoded?.advanced.agentSilence == 45 * 60, "Thresholds default when absent")
 expect(decoded?.advanced.openSessionHorizon == 8 * 60 * 60, "The open-session horizon defaults when absent")
-let misspelt = try? JSONDecoder().decode(AppSettings.self, from: Data(#"{"notch":{"placement":"top","width":80},"providers":{"claude":{"sources":["editor","voice"]}}}"#.utf8))
+let misspelt = try? JSONDecoder().decode(AppSettings.self, from: Data(#"{"notch":{"placement":"ceiling","width":80},"providers":{"claude":{"sources":["editor","voice"]}}}"#.utf8))
 expect(misspelt?.notch.placement == .left && misspelt?.notch.width == 80, "An unknown placement takes its default and keeps the keys beside it")
 expect(misspelt?.provider("claude").sources == [.editor, .terminal], "An unknown source falls back to the default set, not to a rejected file")
 let roundTrip = (try? JSONEncoder().encode(AppSettings())).flatMap { try? JSONDecoder().decode(AppSettings.self, from: $0) }
@@ -643,10 +644,197 @@ if let codex {
     expect(three.headlineGauge(for: "codex")?.percentage == 90, "Three logins show the busiest session window")
 }
 
-expect(ProviderRegistry.builtIn.map(\.id) == ["codex", "claude"], "Built-in providers are registered in notch order")
+expect(ProviderRegistry.builtIn.map(\.id) == ["codex", "claude", "cursor"], "Built-in providers are registered in notch order")
 var disabled = AppSettings()
 disabled.update("codex") { $0.enabled = false }
-expect(ProviderRegistry.enabled(disabled).map(\.id) == ["claude"], "A disabled provider is left out")
+expect(!ProviderRegistry.enabled(disabled).contains { $0.id == "codex" } && ProviderRegistry.enabled(disabled).contains { $0.id == "claude" }, "A disabled provider is left out")
+
+// MARK: Tracking by default
+
+// A provider nobody has installed must not put an empty ring on the notch; an
+// explicit choice in Settings wins either way. Only asserted where Cursor is
+// genuinely absent, so the check means the same on every machine.
+let emptyHome = FileManager.default.temporaryDirectory.appending(path: "agentnotch-home-\(UUID().uuidString)", directoryHint: .isDirectory)
+try? FileManager.default.createDirectory(at: emptyHome, withIntermediateDirectories: true)
+if !FileManager.default.fileExists(atPath: "/Applications/Cursor.app") {
+    expect(!AppSettings().isEnabled(CursorProvider(), home: emptyHome), "A provider whose tool is not installed is off by default")
+    expect(ProviderRegistry.enabled(AppSettings(), home: emptyHome).map(\.id) == ["codex", "claude"], "An uninstalled provider puts no ring on the notch")
+}
+var optedIn = AppSettings()
+optedIn.update("cursor") { $0.enabled = true }
+expect(ProviderRegistry.enabled(optedIn, home: emptyHome).map(\.id) == ["codex", "claude", "cursor"], "An explicit choice tracks a provider whatever is installed")
+expect(AppSettings().isEnabled(ClaudeProvider(), home: emptyHome) && AppSettings().isEnabled(CodexProvider(), home: emptyHome), "Claude and Codex are tracked by default")
+let optedOut = try? JSONDecoder().decode(AppSettings.self, from: Data(#"{"providers":{"claude":{"enabled":false}}}"#.utf8))
+expect(optedOut?.isEnabled(ClaudeProvider(), home: emptyHome) == false, "An explicit off is honoured")
+let undecided = try? JSONDecoder().decode(AppSettings.self, from: Data(#"{"providers":{"cursor":{"sources":["editor"]}}}"#.utf8))
+expect(undecided?.provider("cursor").enabled == nil, "Other settings for a provider leave the tracking choice unmade")
+expect(NotchPlacement.top.isEdge && NotchPlacement.top.isHorizontal && !NotchPlacement.left.isHorizontal && !NotchPlacement.menuBar.isEdge, "Placements know their axis")
+expect((try? JSONDecoder().decode(AppSettings.self, from: Data(#"{"notch":{"placement":"top"}}"#.utf8)))?.notch.placement == .top, "The top edge decodes")
+try? FileManager.default.removeItem(at: emptyHome)
+
+// MARK: Session registry and process identity
+
+// Claude Code's `<home>/sessions/<pid>.json` links a transcript to its process. The
+// link is trusted only while the kernel's start time for that pid agrees with the
+// record, because the file outlives the process and the pid is handed on.
+let registryRecord = Data(#"{"pid":58771,"sessionId":"sess-1","cwd":"/Users/test/work/acme","startedAt":1788626844412,"procStart":"Sat Sep  5 16:47:23 2026","entrypoint":"claude-vscode","kind":"interactive","peerFeatures":["notify_idle"]}"#.utf8)
+let registryLink = ClaudeProvider.sessionProcess(from: registryRecord)
+expect(registryLink?.sessionID == "sess-1" && registryLink?.process.pid == 58771, "A registry record names its session and process")
+expect(registryLink?.process.startedAt == Date(timeIntervalSince1970: 1788626844.412), "A registry record's start is read as epoch milliseconds")
+expect(ClaudeProvider.sessionProcess(from: Data(#"{"peerToken":"x","pidDomain":"darwin","procStart":"Sat Sep  5 16:47:23 2026"}"#.utf8)) == nil, "A registry key file is not a session record")
+@MainActor func agentProcess(pid: Int32, startedAt: Date?) -> AgentProcess {
+    AgentProcess(pid: pid, parentPID: 1, providerID: "claude", executablePath: "/usr/local/bin/claude", workingDirectory: "/Users/test/work/acme", tty: nil, accountHome: nil, isExecuting: false, startTime: startedAt)
+}
+let registered = SessionProcess(pid: 58771, startedAt: date("2026-09-05T16:47:24Z"))
+expect(SessionScanner.isSameProcess(registered, agentProcess(pid: 58771, startedAt: date("2026-09-05T16:47:23Z"))), "A process started a second before its session registered is the session's")
+expect(!SessionScanner.isSameProcess(registered, agentProcess(pid: 58771, startedAt: date("2026-09-05T18:00:00Z"))), "A process started long after the record inherited the pid and is not the session's")
+expect(SessionScanner.isSameProcess(registered, agentProcess(pid: 58771, startedAt: nil)), "With no start time to compare the pid is trusted")
+expect(SessionScanner.isSameProcess(SessionProcess(pid: 58771), agentProcess(pid: 58771, startedAt: date("2026-09-05T18:00:00Z"))), "A record with no start time trusts the pid")
+if let codex {
+    var first = codex
+    first.processIdentifier = 100
+    var second = codex
+    second.processIdentifier = 200
+    second.lastActive = codex.lastActive.addingTimeInterval(-30)
+    expect(DashboardSnapshot(sessions: [first, second], scannedAt: .now).openSessions(for: "codex").count == 2, "Two processes in one folder are two rows")
+    var exited = codex
+    exited.lastActive = codex.lastActive.addingTimeInterval(-60)
+    let rows = DashboardSnapshot(sessions: [first, exited], scannedAt: .now).openSessions(for: "codex")
+    expect(rows.count == 1 && rows.first?.processIdentifier == 100, "A transcript with no process is not listed beside a live one in its folder")
+}
+
+// MARK: Codex thread index
+
+// The index names the rollouts worth reading: a person's own threads, newest first,
+// with archived threads and subagents left out before a byte of them is read. A
+// thread the index has not recorded yet is still found in today's folder.
+let codexHome = FileManager.default.temporaryDirectory.appending(path: "agentnotch-codex-\(UUID().uuidString)", directoryHint: .isDirectory)
+let codexPlugin = CodexProvider()
+let codexAccount = ProviderAccount(providerID: "codex", id: codexHome.path, name: "default", home: codexHome)
+let codexDay = date("2026-09-05T12:00:00Z")
+let codexDayParts = Calendar.current.dateComponents([.year, .month, .day], from: codexDay)
+let codexDayFolder = codexHome.appending(path: String(format: "sessions/%04d/%02d/%02d", codexDayParts.year ?? 0, codexDayParts.month ?? 0, codexDayParts.day ?? 0), directoryHint: .isDirectory)
+try? FileManager.default.createDirectory(at: codexDayFolder, withIntermediateDirectories: true)
+expect(codexPlugin.transcriptCandidates(for: codexAccount, context: ProviderContext(now: codexDay)) == nil, "Without an index the scanner walks the tree")
+@MainActor func rollout(_ name: String) -> URL {
+    let url = codexDayFolder.appending(path: "\(name).jsonl")
+    try? "{}\n".write(to: url, atomically: true, encoding: .utf8)
+    return url.standardizedFileURL
+}
+let userRollout = rollout("rollout-user")
+let archivedRollout = rollout("rollout-archived")
+let agentRollout = rollout("rollout-subagent")
+let freshRollout = rollout("rollout-fresh")
+try? Data("stale".utf8).write(to: codexHome.appending(path: "state_4.sqlite"))
+expect(CodexProvider.indexFile(in: codexHome)?.lastPathComponent == "state_4.sqlite", "The index file is found by name")
+var indexDB: OpaquePointer?
+if sqlite3_open(codexHome.appending(path: "state_5.sqlite").path, &indexDB) == SQLITE_OK {
+    let schema = """
+    create table threads (id text primary key, rollout_path text not null, updated_at_ms integer, archived integer not null default 0, thread_source text);
+    insert into threads values ('a', '\(userRollout.path)', 3, 0, 'user');
+    insert into threads values ('b', '\(archivedRollout.path)', 2, 1, 'user');
+    insert into threads values ('c', '\(agentRollout.path)', 1, 0, 'subagent');
+    """
+    expect(sqlite3_exec(indexDB, schema, nil, nil, nil) == SQLITE_OK, "The test index is written")
+}
+sqlite3_close(indexDB)
+expect(CodexProvider.indexFile(in: codexHome)?.lastPathComponent == "state_5.sqlite", "The newest schema version of the index wins")
+expect(SQLiteReader.rows(in: codexHome.appending(path: "state_5.sqlite"), sql: "select count(*) as n from threads")?.first?["n"] == "3", "The reader answers a query against the index")
+expect(SQLiteReader.rows(in: codexHome.appending(path: "state_5.sqlite"), sql: "select id from threads where thread_source = ?", parameters: ["subagent"])?.first?["id"] == "c", "The reader binds parameters")
+expect(SQLiteReader.rows(in: codexHome.appending(path: "missing.sqlite"), sql: "select 1") == nil, "A missing database is nil, not empty")
+let listed = codexPlugin.transcriptCandidates(for: codexAccount, context: ProviderContext(now: codexDay))
+expect(listed?.contains(userRollout) == true, "A person's thread is listed from the index")
+expect(listed?.contains(archivedRollout) == false, "An archived thread is left out, though its file was written today")
+expect(listed?.contains(agentRollout) == false, "A subagent's thread is left out")
+expect(listed?.contains(freshRollout) == true, "A rollout written today that the index has not recorded yet is still read")
+expect(listed?.count == 2, "Nothing else is listed")
+try? FileManager.default.removeItem(at: codexHome)
+
+// MARK: Cursor
+
+// Cursor keeps a row per composer in the editor's own store, with a flag while a run
+// is in flight and another while it is blocked on the person. Fixtures carry the
+// shapes recorded from a real store, paths replaced.
+let cursorFixtures = fixtures.appending(path: "cursor")
+@MainActor func composer(_ name: String) -> [String: Any] {
+    guard let data = try? Data(contentsOf: cursorFixtures.appending(path: "\(name).json")),
+          let header = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+        failures.append("could not load fixture \(name).json")
+        return [:]
+    }
+    return header
+}
+let cursorNow = date("2026-09-05T12:00:00Z")
+let noFolder: (String) -> String? = { _ in nil }
+let runningComposer = CursorProvider.session(composerID: "run1", header: composer("composer-running"), workspaceID: "ws1", createdAt: nil, lastUpdatedAt: nil, workspaceFolder: noFolder, thresholds: thresholds, now: cursorNow)
+expect(runningComposer?.state == .working && runningComposer?.completionSignal == false, "A composer with a run in flight is working")
+expect(runningComposer?.cwd == "/Users/test/work/acme", "A composer is named by its workspace's folder")
+expect(runningComposer?.source == .editor && runningComposer?.id == "cursor:run1", "A composer is an editor session with a namespaced id")
+expect(runningComposer?.lastActive == date("2026-09-05T11:58:00Z"), "A running composer's last activity is when its run started")
+expect(runningComposer?.staleAfter == date("2026-09-05T11:58:00Z").addingTimeInterval(thresholds.agentSilence), "A run is trusted past the quiet turn and capped by the silence limit")
+let blockedComposer = CursorProvider.session(composerID: "b", header: composer("composer-blocked"), workspaceID: "ws1", createdAt: nil, lastUpdatedAt: nil, workspaceFolder: noFolder, thresholds: thresholds, now: cursorNow)
+expect(blockedComposer?.state == .waiting, "A composer with a blocking action is waiting for you")
+let idleComposer = CursorProvider.session(composerID: "i", header: composer("composer-idle"), workspaceID: "ws1", createdAt: nil, lastUpdatedAt: date("2026-09-05T11:00:00Z"), workspaceFolder: noFolder, thresholds: thresholds, now: cursorNow)
+expect(idleComposer?.state == .idle && idleComposer?.completionSignal == true, "A finished composer is idle with a completion")
+expect(idleComposer?.lastActive == date("2026-09-05T11:00:00Z"), "An idle composer's last activity is the row's update time")
+expect(CursorProvider.session(composerID: "d", header: composer("composer-draft"), workspaceID: "ws1", createdAt: nil, lastUpdatedAt: nil, workspaceFolder: noFolder, thresholds: thresholds, now: cursorNow) == nil, "A draft nobody sent is not a session")
+expect(CursorProvider.session(composerID: "e", header: composer("composer-empty-window"), workspaceID: "empty-window", createdAt: nil, lastUpdatedAt: nil, workspaceFolder: noFolder, thresholds: thresholds, now: cursorNow) == nil, "A chat in a window with no folder is not a session")
+let mappedComposer = CursorProvider.session(composerID: "r", header: composer("composer-empty-window"), workspaceID: "1011463e", createdAt: nil, lastUpdatedAt: nil, workspaceFolder: { $0 == "1011463e" ? "/Users/test/work/mapped" : nil }, thresholds: thresholds, now: cursorNow)
+expect(mappedComposer?.cwd == "/Users/test/work/mapped", "A composer with no path in its header is named through its workspace's folder file")
+let cursorStorage = FileManager.default.temporaryDirectory.appending(path: "agentnotch-cursor-\(UUID().uuidString)", directoryHint: .isDirectory)
+try? FileManager.default.createDirectory(at: cursorStorage.appending(path: "abc"), withIntermediateDirectories: true)
+try? Data(#"{"folder":"file:///Users/test/work/acme"}"#.utf8).write(to: cursorStorage.appending(path: "abc/workspace.json"))
+expect(CursorProvider.workspaceFolder(id: "abc", storage: cursorStorage) == "/Users/test/work/acme", "A workspace's folder file names its directory")
+expect(CursorProvider.workspaceFolder(id: "missing", storage: cursorStorage) == nil, "A workspace with no folder file has no directory")
+try? FileManager.default.removeItem(at: cursorStorage)
+let cursorUsage = (try? Data(contentsOf: cursorFixtures.appending(path: "usage-summary.json"))) ?? Data()
+let cursorGauges = CursorProvider.gauges(from: cursorUsage)
+expect(cursorGauges.first?.id == "quota" && cursorGauges.first?.percentage == 9.5, "Cursor's included usage is the headline, read as the dashboard's own percentage")
+expect(cursorGauges.contains { $0.id == "quota-api" && $0.percentage == 19 }, "A touched API share gets its own meter")
+expect(!cursorGauges.contains { $0.id == "quota-on-demand" }, "On-demand spend with no limit is not a meter")
+expect(cursorGauges.first?.resetsAt == Date.parseAgentTimestamp("2026-09-24T03:32:15.933Z"), "Cursor meters reset at the end of the billing cycle")
+expect(CursorProvider.gauges(from: Data("bad".utf8)).isEmpty, "Malformed Cursor usage rejection")
+let glyphTokens = CursorGlyph.pathData.split(separator: " ")
+expect(CursorGlyph.pathData.hasPrefix("M") && glyphTokens.contains("Z"), "The Cursor glyph is path data the brand reader understands")
+expect(glyphTokens.compactMap { Double($0.trimmingCharacters(in: .letters)) }.allSatisfy { (0...1).contains($0) }, "The Cursor glyph stays inside the unit box")
+
+// MARK: Rate limiting
+
+expect(RateLimitBackoff.delay(attempt: 1, retryAfter: nil) == 60, "The first 429 waits a minute")
+expect(RateLimitBackoff.delay(attempt: 2, retryAfter: nil) == 120, "The second doubles")
+expect(RateLimitBackoff.delay(attempt: 8, retryAfter: nil) == 15 * 60, "Doubling is capped")
+expect(RateLimitBackoff.delay(attempt: 1, retryAfter: 0) == 60, "A zero hint does not shorten the wait")
+expect(RateLimitBackoff.delay(attempt: 1, retryAfter: 300) == 300, "A longer hint raises the floor")
+expect(RateLimitBackoff.delay(attempt: 1, retryAfter: 7_200) == 3_600, "A hint is followed for at most an hour")
+var hold = RateLimitBackoff()
+hold.noteRateLimited(retryAfter: nil, now: date("2026-09-05T12:00:00Z"))
+expect(hold.attempts == 1 && hold.isHolding(at: date("2026-09-05T12:00:30Z")) && !hold.isHolding(at: date("2026-09-05T12:01:01Z")), "A hold lasts its delay and then lifts")
+hold.noteRateLimited(retryAfter: nil, now: date("2026-09-05T12:01:01Z"))
+expect(hold.retryAt == date("2026-09-05T12:03:01Z"), "A second 429 in a row waits twice as long")
+expect(RetryAfter.seconds(fromHeader: "120") == 120, "Retry-After in seconds")
+expect(RetryAfter.seconds(fromHeader: "Sat, 05 Sep 2026 12:05:00 GMT", now: date("2026-09-05T12:00:00Z")) == 300, "Retry-After as an HTTP date")
+expect(RetryAfter.seconds(fromHeader: "soon") == nil, "An unreadable Retry-After is no hint")
+let legacyStore = Data(#"{"claude":{"gauges":[],"fetchedAt":100}}"#.utf8)
+expect(LiveUsageService.decodeStore(legacyStore)?.usage["claude"]?.fetchedAt == Date(timeIntervalSinceReferenceDate: 100), "The previous store shape still decodes")
+let storeWithHold = LiveUsageService.Store(usage: [:], rateLimits: ["acct": hold])
+let encodedStore = (try? JSONEncoder().encode(storeWithHold)) ?? Data()
+expect(LiveUsageService.decodeStore(encodedStore) == storeWithHold, "A hold survives the store round trip")
+
+// MARK: Credential reuse
+
+// Claude Code's item is asked when it last changed, which needs no access to its
+// data and raises no dialog; the copy this app keeps records the stamp it was taken
+// at. The two together decide whether reading the item could return anything new.
+let liveToken = CredentialToken(value: "t", accountID: nil, expiresAt: Date(timeIntervalSinceNow: 3_600))
+let expiredToken = CredentialToken(value: "t", accountID: nil, expiresAt: Date(timeIntervalSinceNow: -60))
+expect(ClaudeProvider.reuse(cached: nil, storedStamp: nil, sourceStamp: "1") == .readSource, "No copy means the item is read")
+expect(ClaudeProvider.reuse(cached: liveToken, storedStamp: "1", sourceStamp: "1") == .serveCached, "A live copy of an unchanged item is served")
+expect(ClaudeProvider.reuse(cached: liveToken, storedStamp: "1", sourceStamp: "2") == .readSource, "A live copy of an item that has changed is re-read")
+expect(ClaudeProvider.reuse(cached: liveToken, storedStamp: nil, sourceStamp: "2") == .serveCached, "A live copy with no stamp to compare is served")
+expect(ClaudeProvider.reuse(cached: liveToken, storedStamp: "1", sourceStamp: nil) == .serveCached, "A live copy is served when the item cannot be asked")
+expect(ClaudeProvider.reuse(cached: expiredToken, storedStamp: "1", sourceStamp: "1") == .expiredUnchanged, "An expired copy of an unchanged item is expired without a read")
+expect(ClaudeProvider.reuse(cached: expiredToken, storedStamp: "1", sourceStamp: "2") == .readSource, "An expired copy of a changed item is re-read")
+expect(ClaudeProvider.reuse(cached: expiredToken, storedStamp: nil, sourceStamp: nil) == .readSource, "An expired copy with nothing to compare is re-read")
 
 if failures.isEmpty {
     print("agentnotch self-test passed (\(checkCount) checks)")

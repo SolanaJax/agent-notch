@@ -16,8 +16,12 @@ public struct AgentProcess: Sendable, Hashable {
     /// A shell child is running under this process right now: a command tool is
     /// executing, which a prompt never has because nothing was approved.
     public let isExecuting: Bool
+    /// When the kernel started this process. A harness's own record of a session's
+    /// pid is trusted only while this agrees with it, because a pid outlives no
+    /// process and the system hands it on.
+    public let startTime: Date?
 
-    public init(pid: pid_t, parentPID: pid_t, providerID: String, executablePath: String, workingDirectory: String, tty: String?, accountHome: String?, isExecuting: Bool) {
+    public init(pid: pid_t, parentPID: pid_t, providerID: String, executablePath: String, workingDirectory: String, tty: String?, accountHome: String?, isExecuting: Bool, startTime: Date? = nil) {
         self.pid = pid
         self.parentPID = parentPID
         self.providerID = providerID
@@ -26,6 +30,7 @@ public struct AgentProcess: Sendable, Hashable {
         self.tty = tty
         self.accountHome = accountHome
         self.isExecuting = isExecuting
+        self.startTime = startTime
     }
 }
 
@@ -190,7 +195,8 @@ public struct ProcessTable: Sendable, Hashable {
                 workingDirectory: partial.cwd,
                 tty: ProcessInfoReader.tty(partial.info),
                 accountHome: home,
-                isExecuting: executing.contains(partial.pid)
+                isExecuting: executing.contains(partial.pid),
+                startTime: ProcessInfoReader.startTime(partial.info)
             )
         }.sorted { $0.pid < $1.pid }
         return ProcessTable(processes: processes)
@@ -241,6 +247,11 @@ public enum ProcessInfoReader {
             current = parent
         }
         return chain
+    }
+
+    static func startTime(_ info: proc_bsdinfo) -> Date? {
+        guard info.pbi_start_tvsec > 0 else { return nil }
+        return Date(timeIntervalSince1970: Double(info.pbi_start_tvsec) + Double(info.pbi_start_tvusec) / 1_000_000)
     }
 
     /// Controlling terminal device path, `/dev/ttys003`, or nil without one.

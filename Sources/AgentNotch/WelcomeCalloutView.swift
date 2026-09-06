@@ -38,13 +38,26 @@ private struct WelcomeCallout: View {
     private var shape: PointerCardShape {
         PointerCardShape(cornerRadius: 16, tailWidth: WelcomeMetrics.tailAllowance, tailHeight: 18, tailRatio: 0.5, tail: tail)
     }
-    private var edgeName: String { tail == .trailing ? "right" : "left" }
+    private var placeName: String {
+        switch tail {
+        case .leading: return "on this left edge"
+        case .trailing: return "on this right edge"
+        case .top: return "at the top of the screen"
+        }
+    }
+    private var arrow: String {
+        switch tail {
+        case .leading: return "arrow.left"
+        case .trailing: return "arrow.right"
+        case .top: return "arrow.up"
+        }
+    }
 
     var body: some View {
         HStack(alignment: .top, spacing: 12) {
             ZStack {
                 Circle().fill(Palette.good.opacity(0.18))
-                Image(systemName: tail == .trailing ? "arrow.right" : "arrow.left")
+                Image(systemName: arrow)
                     .font(.system(size: 11, weight: .bold))
                     .foregroundStyle(Palette.good)
             }
@@ -52,7 +65,7 @@ private struct WelcomeCallout: View {
             .padding(.top, 1)
 
             VStack(alignment: .leading, spacing: 4) {
-                Text("Agent Notch sits on this \(edgeName) edge")
+                Text("Agent Notch sits \(placeName)")
                     .font(.system(size: 13, weight: .semibold))
                     .foregroundStyle(Palette.primaryText)
                 Text("It hides when the pointer leaves. Hover it to see quota and sessions, right-click it for settings.")

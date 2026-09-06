@@ -70,7 +70,7 @@ enum GlassWeight {
 }
 
 /// Which side of a card its tail is on: the screen edge the notch sits on, or the
-/// top when the card hangs from a menu bar item.
+/// top when the card hangs from a menu bar item or from the top-edge bar.
 enum TailSide {
     case leading
     case trailing
@@ -80,7 +80,7 @@ enum TailSide {
         switch placement {
         case .left: self = .leading
         case .right: self = .trailing
-        case .menuBar: self = .top
+        case .top, .menuBar: self = .top
         }
     }
 }
@@ -92,7 +92,9 @@ private func mirrored(_ path: Path, in rect: CGRect) -> Path {
 
 /// Screen-edge slab. Built from a continuous rounded rectangle pushed past the
 /// screen edge, so the visible corners are true squircles and the docked side
-/// stays flush with the display.
+/// stays flush with the display. On the top edge the same construction gives a
+/// straight-sided bar with two rounded bottom corners, which is the shape of the
+/// display's own notch, so the two meet as one object.
 struct NotchShape: InsettableShape {
     var cornerRadius: CGFloat = 28
     var edge: NotchPlacement = .left
@@ -100,14 +102,15 @@ struct NotchShape: InsettableShape {
 
     func path(in rect: CGRect) -> Path {
         let bounds = rect.insetBy(dx: inset, dy: inset)
-        let extended = CGRect(
-            x: bounds.minX - cornerRadius * 2,
-            y: bounds.minY,
-            width: bounds.width + cornerRadius * 2,
-            height: bounds.height
-        )
+        let extended: CGRect
+        switch edge {
+        case .top, .menuBar:
+            extended = CGRect(x: bounds.minX, y: bounds.minY - cornerRadius * 2, width: bounds.width, height: bounds.height + cornerRadius * 2)
+        case .left, .right:
+            extended = CGRect(x: bounds.minX - cornerRadius * 2, y: bounds.minY, width: bounds.width + cornerRadius * 2, height: bounds.height)
+        }
         let path = RoundedRectangle(cornerRadius: cornerRadius, style: .continuous).path(in: extended)
-        return edge == .left ? path : mirrored(path, in: rect)
+        return edge == .right ? mirrored(path, in: rect) : path
     }
 
     func inset(by amount: CGFloat) -> Self {

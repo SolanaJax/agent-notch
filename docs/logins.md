@@ -161,12 +161,16 @@ Under **Settings → Providers → Claude → Logins**, each discovered home has
 
 Transcripts record no account, so attribution walks four steps in order and stops at the first that answers:
 
-1. **The harness's own session file.** Claude Code records the process id running each transcript, which ties a session to an exact process, and that process to its login. This also tells two sessions in the same folder apart.
+1. **The harness's own session file.** Claude Code records the process id running each transcript, which ties a session to an exact process, and that process to its login. The pid is trusted only while the process's start time agrees with the file, so a pid the system has handed on is not mistaken for the session. This also tells two sessions in the same folder apart.
 2. **The running process's environment.** A `claude` process started under `CLAUDE_CONFIG_DIR` carries the variable, read through `sysctl`, which needs no permission for your own processes. Exact, live, terminal or editor.
 3. **A running process with the variable unset**, which means the default home. This outranks the next step, because several logins can list the same folder.
 4. **The login's project list.** `.claude.json` records every folder the login has been used in. This is what covers sessions whose process has already exited.
 
 Live sessions are therefore attributed exactly. A finished session in a folder both logins have used can be labelled with the wrong one, because the only remaining evidence is a folder both of them claim.
+
+## Cursor
+
+One account per Cursor `User` directory, `~/Library/Application Support/Cursor/User` by default. The account read is the one the editor is signed into, taken from the editor's own store, so there is nothing to sign in to here. A second profile or install is another `User` directory, added under Settings → Providers → Cursor → Logins.
 
 ## Codex
 
