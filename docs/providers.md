@@ -8,7 +8,7 @@ A provider is one folder under `Sources/AgentNotchCore/Providers/` and one line 
 2. Write a type conforming to `ProviderPlugin` (see below). Copy `Codex/CodexProvider.swift` as the simpler starting point; copy `Claude/` if the provider runs subagents or background commands and you need a `settle` step.
 3. Write a `TranscriptFolder`: a value type with `ingest(line:)` and `finalize(sessionID:now:)`. It must tolerate malformed lines, records out of order, and re-folding a record it has already seen. A provider whose state is not a transcript returns `EmptyTranscriptFolder()`, no transcript roots, and produces its sessions in `sessions(for:context:)`; `Cursor/` is the example, reading an editor's SQLite store through `SQLiteReader`. A provider with an index of its own can name the files worth reading in `transcriptCandidates`, as `Codex/` does.
 4. Read the credential read-only. Never refresh a token.
-5. Map the usage response to `UsageGauge` values. Use `quota` as the id of the session window and `quota-weekly` for the weekly one, so the notch picks the right ring. On a 429 return `.failed(_, rateLimited: true, retryAfter:)` with the `Retry-After` header through `RetryAfter.seconds(from:)`; the usage service pauses that account and doubles the pause per repeat.
+5. Map the usage response to `UsageGauge` values. Use `quota` as the id of the session window, so the notch picks the right ring, and another id for each longer window (Codex uses `quota-weekly`, Claude `quota-seven-day`). Classify a window by its length where the response gives one, not by its slot. Pass that length as `windowLength` and set `resetsAt`, so the card can say where the window is heading; leave `windowLength` nil when the response does not give it, and nothing is forecast. The usage service stamps `readAt` with the round's time unless the gauge already carries one. On a 429 return `.failed(_, rateLimited: true, retryAfter:)` with the `Retry-After` header through `RetryAfter.seconds(from:)`; the usage service pauses that account and doubles the pause per repeat.
 6. Give the process names the provider runs under, so the process table can see it. If a running process carries its account home in an environment variable, name it in `accountEnvironmentVariable`.
 7. Add a glyph as normalised path data (below) and a trademark note in the file header.
 8. Add fixtures under `Tests/Fixtures/<id>/`: a working session, a finished one, a terminal one, a malformed line. Add checks to `Sources/agentnotch-selftest/main.swift`.
@@ -28,22 +28,29 @@ public protocol ProviderPlugin: Sendable {
     var accountEnvironmentVariable: String? { get }   // default nil
     func defaultAccountHome(home: URL) -> URL?        // default nil: the home a process with that variable unset runs under
     var quotaUnavailableText: String { get }          // default provided
+    var usageRequestOffText: String { get }           // default: quotaUnavailableText; shown while the usage request is turned off for the provider
     func isAvailable(home: URL) -> Bool               // default true: whether the tool is installed, which sets the tracking default
 
     func accounts(context: ProviderContext) -> [ProviderAccount]
     func transcriptRoots(for account: ProviderAccount, context: ProviderContext) -> [URL]
     func transcriptCandidates(for account: ProviderAccount, context: ProviderContext) -> [URL]?   // default nil: let the scanner walk the roots
     func watchedDirectories(context: ProviderContext) -> [URL]      // default []
+    func watchedDirectories(for account: ProviderAccount) -> [URL]  // default []: per-account folders whose changes should trigger a scan
     func skipsDirectory(named name: String) -> Bool                 // default false
+    func files(_ transcript: URL, under workspace: String) -> Bool  // default false: whether a transcript is kept under that project folder
 
     func makeFolder(context: ProviderContext) -> any TranscriptFolder
     func sessions(for account: ProviderAccount, context: ProviderContext) -> [AgentSession]   // default []: sessions from a store that is not a transcript
     func settle(_ session: AgentSession, transcript: URL, context: ProviderContext) -> AgentSession   // default: unchanged
     func attributeAccount(for session: AgentSession, accounts: [ProviderAccount]) -> ProviderAccount? // default: project paths, else the only account
-    func sessionProcesses(for account: ProviderAccount) -> [String: SessionProcess]   // default [:]: session id to pid and start, when the harness records it
+    func sessionProcesses(for account: ProviderAccount) -> [(sessionID: String, process: SessionProcess)]   // default []: every process record the harness keeps, session id to pid, start, status and title; the scanner picks the newest live one per session
+    func sessionsOnScreen(workspace: String, home: URL) -> EditorScreen?              // default nil: the conversations an editor window on the folder shows, and when the editor last saved that state; a conversation the window may have switched back from is folded away only on state saved after its last record; set `isComplete: false` when a store exists but cannot be read, and no process is ended on it
 
     func credential(for account: ProviderAccount) -> Result<CredentialToken, CredentialFailure>      // default: not signed in
+    func credential(for account: ProviderAccount, gate: UsageRequestGate) -> Result<CredentialToken, CredentialFailure>  // default: credential(for:); the usage service's read, with the gate to ask before each step and to make a copy inside
     func discardCachedCredential(for account: ProviderAccount)                                       // default: nothing
+    func discardAllCachedCredentials()                                                               // default: nothing; every copy kept, for any login, while the usage request is turned off
+    func credentialRevision(for account: ProviderAccount) -> String?                                // default nil: a cheap stamp of where the credential lives, read without any dialog; when it changes, a token held in memory is dropped and read again
     func fetchUsage(token: CredentialToken, account: ProviderAccount, session: URLSession) async -> UsageOutcome  // default: quotaUnavailableText
 
     func newAccountHome(named name: String, home: URL) -> URL?                    // default nil: one account per machine
@@ -61,10 +68,13 @@ Every method with a default has one in a protocol extension, but all of them are
 
 - `id` as `"<provider id>:<session id>"`.
 - `state`: `.working` while the provider's evidence says so, `.idle` on an explicit end, `.waiting` only if the provider can tell that a person is being asked. Leave the timeout to `thresholds.quietTurn`.
-- `completionSignal` true only on an explicit successful end. This is what shows the finished notice.
+- `completionSignal` true only on an explicit end. This is what shows the finished notice. Set `runFailed` as well when that end reports an error, and the notice says the run stopped with an error. Keep only the fact, never the error text.
 - `source`: `.editor`, `.terminal`, or `.unknown`. Record it; do not filter on it. Settings do the filtering.
 - `gauges`: a `context` gauge for the session's own context pressure if the transcript reports usage. Account-wide quota belongs in `fetchUsage`, not here.
 - `staleAfter`, `backgroundWork`, `pendingCalls` if the provider tracks those; otherwise leave the defaults.
+- `lastPrompt` and `lastReply`, the newest prompt the person typed and the newest record the model wrote, if the transcript tells them apart. The Running sessions window shows them.
+
+A file too big to read whole is read as its head and tail, and the folder's `skipped()` is called between the two. Drop anything that claimed to be the latest of something on the strength of the head alone; the default does nothing.
 
 Re-folding must be harmless. The scanner appends new lines to the same folder, and the last line of a read can be torn and handed in twice.
 

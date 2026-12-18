@@ -27,7 +27,12 @@ export CLANG_MODULE_CACHE_PATH="$project_dir/.build/clang-module-cache"
 swift build -c release --disable-sandbox
 mkdir -p "$app_dir/Contents/MacOS"
 mkdir -p "$app_dir/Contents/Resources"
+mkdir -p "$app_dir/Contents/Helpers"
 cp "$build_dir/AgentNotch" "$app_dir/Contents/MacOS/AgentNotch"
+# The helper Claude Code runs for the opt-in status line and lifecycle events. It is
+# nested code, so each branch below signs it with the same identity before the app.
+helper="$app_dir/Contents/Helpers/agentnotch-bridge"
+cp "$build_dir/agentnotch-bridge" "$helper"
 cp "$project_dir/App/Info.plist" "$app_dir/Contents/Info.plist"
 [[ -f "$project_dir/App/AppIcon.icns" ]] && cp "$project_dir/App/AppIcon.icns" "$app_dir/Contents/Resources/AppIcon.icns"
 plutil -lint "$app_dir/Contents/Info.plist"
@@ -50,17 +55,21 @@ apple_identity=${AGENTNOTCH_SIGN_IDENTITY:-$(security find-identity -v -p codesi
 if [[ $apple_identity == "Developer ID Application:"* ]]; then
   # Notarisation requires the hardened runtime and a secure timestamp. The
   # entitlement keeps terminal tab selection (Apple Events) working under it.
+  codesign --force --timestamp --options runtime --sign "$apple_identity" "$helper"
   codesign --force --timestamp --options runtime \
-    --entitlements "$root/App/Entitlements.plist" --sign "$apple_identity" "$app_dir"
+    --entitlements "$project_dir/App/Entitlements.plist" --sign "$apple_identity" "$app_dir"
   echo "Signed with \"$apple_identity\", hardened runtime on: ready for notarytool."
 elif [[ -n $apple_identity ]]; then
+  codesign --force --sign "$apple_identity" "$helper"
   codesign --force --sign "$apple_identity" "$app_dir"
   echo "Signed with \"$apple_identity\": its Team ID keeps keychain grants across rebuilds."
 elif [[ -f $pass_file ]] && security find-certificate -c "$identity" "$keychain" >/dev/null 2>&1; then
   security unlock-keychain -p "$(<"$pass_file")" "$keychain"
+  codesign --force --sign "$identity" --keychain "$keychain" "$helper"
   codesign --force --sign "$identity" --keychain "$keychain" "$app_dir"
   echo "note: local identity has no Team ID; token reads fall back to /usr/bin/security, silently." >&2
 elif command -v codesign >/dev/null; then
+  codesign --force --sign - "$helper"
   codesign --force --sign - "$app_dir"
   echo "note: ad-hoc signed, so this build invalidates the Accessibility grant." >&2
   echo "      run ./scripts/setup-signing.sh once to make the grant stick." >&2

@@ -1,3 +1,4 @@
+import AgentNotchBridgeKit
 import AgentNotchCore
 import AppKit
 import Combine
@@ -11,6 +12,11 @@ final class OverlayController: ObservableObject {
     @Published private(set) var accessibilityGranted = false
     private var accessibilityPrompted = false
     @Published private(set) var completionNotice: CompletionNotice?
+    /// Shares the notice panel, and stays until clicked: a run left overnight can
+    /// cross a spend threshold with nobody watching.
+    @Published private(set) var spendNotice: SpendAlert?
+    /// A quota window heading to run out before it resets. Brief, like a run notice.
+    @Published private(set) var runOutNotice: RunOutAlert?
     /// The first-launch callout is up and holding the notch open.
     @Published private(set) var welcomeVisible = false
     /// Vertical position of the popout tail, 0...1 from the top of the card, so it
@@ -29,6 +35,11 @@ final class OverlayController: ObservableObject {
     /// The display's own notch on the screen the top-edge bar hangs from, when that
     /// placement is chosen and the display has one. Nil otherwise.
     @Published private(set) var hardwareNotch: CGSize?
+    /// Problems with the opt-in Claude status line or events, for the card to flag.
+    @Published private(set) var integrationProblems: [String] = []
+    /// What each provider's public status page says is not working, when outage
+    /// marks are on. Empty otherwise.
+    @Published private(set) var outages: [String: ProviderOutage] = [:]
 
     let settingsModel: SettingsModel
     var settings: AppSettings { settingsModel.settings }
@@ -51,13 +62,22 @@ final class OverlayController: ObservableObject {
 
     private let scanner: SessionScanner
     private let liveUsage: LiveUsageService
+    /// Which providers' usage request is off, as the settings say now. The usage
+    /// service reads it at each moment of use (`UsageRequestsOff`).
+    private let usageRequestsOff: UsageRequestsOff
+    /// The opt-in Claude sources. Idle while every one of their settings is off.
+    let extras = ClaudeExtras()
     private let settingsWindow = SettingsWindowController()
+    private let runningWindow = RunningSessionsWindowController()
     private let statusItems = StatusItemController()
     private var outsideClickMonitor: Any?
     private var watcher: TranscriptWatcher?
     private var notchPanel: NSPanel?
     private var popoutPanel: NSPanel?
     private var completionPanel: NSPanel?
+    /// The permission card, when answering from the notch is on. Its own panel, so a
+    /// run notice and a card never share one target.
+    private var approvalPanel: NSPanel?
     private var welcomePanel: NSPanel?
     private var detachedPanel: NSPanel?
     private weak var detachedHost: (any WindowDragRegionHosting)?
@@ -65,6 +85,11 @@ final class OverlayController: ObservableObject {
     private var scanTask: Task<Void, Never>?
     private var liveTask: Task<Void, Never>?
     private var refreshPending = false
+    /// What the watcher reported since the last scan started, so that scan can check
+    /// those files alone. `walkDue` is set by every refresh that cannot say what
+    /// changed, and then the scan walks the transcript folders as before.
+    private var changedPaths: Set<String> = []
+    private var walkDue = true
     private var liveCache: [String: LiveUsage] = [:]
     private var lastWorkingIDs: Set<String> = []
     private var lastTable: ProcessTable?
@@ -77,7 +102,20 @@ final class OverlayController: ObservableObject {
     private var dismissTask: Task<Void, Never>?
     private var completionDismissTask: Task<Void, Never>?
     private var completionQueue: [CompletionNotice] = []
+    /// Left-behind processes already sent SIGTERM, by pid and start time.
+    private var signalledLingering: Set<String> = []
+    private var spendAlerts = SpendAlertTracker()
+    private let spendAlertsURL = SettingsStore.defaultDirectory.appending(path: "spend-alerts.json")
+    /// Alerts that have played their sound, so one returning after a run notice is quiet.
+    private var announcedSpend: Set<String> = []
+    private var runOutAlerts = RunOutTracker()
+    private let runOutAlertsURL = SettingsStore.defaultDirectory.appending(path: "run-out-alerts.json")
+    private var runOutQueue: [RunOutAlert] = []
     private var completionTracker = CompletionTracker()
+    /// The idle-sleep assertion held while a session works, when that is turned on.
+    private var awakeActivity: NSObjectProtocol?
+    private let statusService = ProviderStatusService()
+    private var outageTask: Task<Void, Never>?
     private var pointerOverNotch = false
     private var pointerOverPopout = false
     private var subscriptions: Set<AnyCancellable> = []
@@ -88,6 +126,9 @@ final class OverlayController: ObservableObject {
     /// one that replaced it when it finally returns.
     private var scanGeneration = 0
     private var firstScanDone = false
+    private static let scanSpacing: TimeInterval = 2
+    /// Past this many reported paths a walk is the cheaper way to find out.
+    private static let changedPathLimit = 2_000
 
     private var notchSize: NSSize {
         isTop
@@ -111,10 +152,17 @@ final class OverlayController: ObservableObject {
         self.settingsModel = settingsModel
         appliedSettings = settingsModel.settings
         scanner = SessionScanner(plugins: settingsModel.plugins)
-        liveUsage = LiveUsageService(plugins: settingsModel.plugins)
+        usageRequestsOff = UsageRequestsOff(settingsModel.settings.usageRequestsOff)
+        liveUsage = LiveUsageService(plugins: settingsModel.plugins, requestsOff: usageRequestsOff)
         providers = ProviderRegistry.enabled(settingsModel.settings, from: settingsModel.plugins)
         isPinned = settingsModel.settings.notch.alwaysVisible
         detachedProviderIDs = Set(providers.map(\.id))
+        if let data = try? Data(contentsOf: spendAlertsURL), let stored = try? JSONDecoder().decode(SpendAlertTracker.self, from: data) {
+            spendAlerts = stored
+        }
+        if let data = try? Data(contentsOf: runOutAlertsURL), let stored = try? JSONDecoder().decode(RunOutTracker.self, from: data) {
+            runOutAlerts = stored
+        }
     }
 
     func plugin(_ id: String) -> (any ProviderPlugin)? {
@@ -140,9 +188,13 @@ final class OverlayController: ObservableObject {
         // SwiftUI the glass surface is clipped to its card shape, which left the
         // trailing edge of the notice, the chevron included, refusing clicks.
         let completionHost = hostingView(CompletionToastView(model: self))
-        completionHost.onPress = { [weak self] in self?.focusCompletion() }
+        completionHost.onPress = { [weak self] in self?.pressNotice() }
         completion.contentView = completionHost
         completionPanel = completion
+
+        let approval = makePanel(size: NSSize(width: ApprovalMetrics.width, height: ApprovalMetrics.height))
+        approval.contentView = hostingView(ApprovalCardView(model: self, extras: extras))
+        approvalPanel = approval
 
         let welcome = makePanel(size: welcomeSize)
         let welcomeHost = hostingView(WelcomeCalloutView(model: self))
@@ -159,6 +211,19 @@ final class OverlayController: ObservableObject {
         watchedPaths = watchTargets.map(\.path)
         self.watcher = watcher
 
+        // Not debounced like the rest below: from the moment a usage request is
+        // turned off, no round may read a token for it. Only an off is taken here.
+        // An on is published before the settings file has accepted or refused it, so
+        // it waits for `settingsChanged`, which reads the settings as they then stand.
+        settingsModel.$settings
+            .map(\.usageRequestsOff)
+            .removeDuplicates()
+            .dropFirst()
+            .sink { [weak self] off in
+                guard let self else { return }
+                self.usageRequestsChanged(self.usageRequestsOff.current.union(off))
+            }
+            .store(in: &subscriptions)
         // Debounced: a keystroke in a settings text field is a change, and each
         // change re-derives providers, rewatches directories and rescans.
         settingsModel.$settings
@@ -181,6 +246,37 @@ final class OverlayController: ObservableObject {
         NSWorkspace.shared.notificationCenter.addObserver(forName: NSWorkspace.didWakeNotification, object: nil, queue: .main) { [weak self] _ in
             Task { @MainActor in self?.wokeFromSleep() }
         }
+
+        // No transcript changed, so the scan re-judges what it holds without walking
+        // the folders: a status line can redraw several times a second.
+        extras.onChange = { [weak self] in self?.refresh(changed: []) }
+        // On the next turn of the run loop, once the published value has changed.
+        extras.$installed
+            .receive(on: RunLoop.main)
+            .sink { [weak self] _ in self?.updateIntegrationProblems() }
+            .store(in: &subscriptions)
+        extras.front = { [weak self] sessionID, home in
+            await self?.front(ofSession: sessionID, home: home) ?? .unknown
+        }
+        extras.currentAnswering = { [weak self] in self?.settingsModel.answeringNow ?? [] }
+        // Answering is kept apart from the settings. The moment the logins answered for
+        // change, for any reason, a held prompt of one no longer listed is let go.
+        settingsModel.$answering
+            .dropFirst()
+            .removeDuplicates()
+            .sink { [weak self] answering in
+                guard let self else { return }
+                self.extras.sync(self.settings.integrations, answering: answering, accounts: self.snapshot.accounts)
+            }
+            .store(in: &subscriptions)
+        extras.$approvalRequests
+            .map { $0.first?.id }
+            .removeDuplicates()
+            .receive(on: RunLoop.main)
+            .sink { [weak self] _ in self?.approvalsChanged() }
+            .store(in: &subscriptions)
+        extras.sync(settings.integrations, answering: settingsModel.answering, accounts: snapshot.accounts)
+        syncOutages()
 
         refresh()
         // After the panels have settled on screen, not in the same frame they appear.
@@ -205,8 +301,8 @@ final class OverlayController: ObservableObject {
             let restored = await liveUsage.current()
             await MainActor.run { self?.applyLiveUsage(restored) }
             while !Task.isCancelled {
-                let (accounts, interval) = await MainActor.run { (self?.snapshot.accounts ?? [], self?.settings.advanced.usageRefresh ?? 300) }
-                let live = await liveUsage.refreshIfNeeded(accounts: accounts, interval: interval)
+                let (accounts, interval, withHidden) = await MainActor.run { (self?.snapshot.accounts ?? [], self?.settings.advanced.usageRefresh ?? 300, self?.providersWithHidden ?? []) }
+                let live = await liveUsage.refreshIfNeeded(accounts: accounts, interval: interval, providersWithHidden: withHidden)
                 await MainActor.run { self?.applyLiveUsage(live) }
                 // Check back promptly until the first scan has found the accounts, so
                 // usage appears seconds after launch rather than a minute. After that
@@ -223,6 +319,10 @@ final class OverlayController: ObservableObject {
 
     /// Applies a settings change made in the window or in the file.
     private func settingsChanged() {
+        // Before the guard below: a usage request turned off and on again within the
+        // debounce leaves the settings as they were, with the off already taken.
+        usageRequestsChanged(settings.usageRequestsOff)
+
         let previous = appliedSettings
         let current = settings
         // The controller's own writes (the Dock-mirrored width, the pin, the welcome
@@ -239,7 +339,10 @@ final class OverlayController: ObservableObject {
         if let selectedProviderID, !providers.contains(where: { $0.id == selectedProviderID }) { hideInteraction(force: true) }
         if previous.notch.placement != current.notch.placement {
             hideInteraction(force: true)
-            dismissCompletion()
+            // The notice actually up: a run-out notice shares the run notice's timer,
+            // and dismissing the run notice instead cancelled that timer and left the
+            // run-out notice up for good, holding every later notice back.
+            if runOutNotice != nil { dismissRunOutNotice() } else { dismissCompletion() }
             dismissWelcome()
         }
         if previous.notch.alwaysVisible != current.notch.alwaysVisible {
@@ -259,11 +362,24 @@ final class OverlayController: ObservableObject {
         }
         applyPlacement()
         if let selectedProviderID { positionPopout(for: selectedProviderID) }
+        // A run notice is dismissed with the old placement; a spend alert stays up, so
+        // it moves to the new one, and so does a permission card.
+        if spendNotice != nil { positionCompletion() }
+        if !extras.approvalRequests.isEmpty { positionApproval() }
         sizeDetachedPanel(placeIfNeeded: false)
         lastWatchCheck = .distantPast
         rewatchIfNeeded()
         windowCache = nil
+        extras.sync(current.integrations, answering: settingsModel.answering, accounts: snapshot.accounts)
+        updateIntegrationProblems()
+        syncKeepAwake(snapshot.sessions)
+        syncOutages()
         refresh()
+    }
+
+    private func updateIntegrationProblems() {
+        let problems = extras.problems
+        if problems != integrationProblems { integrationProblems = problems }
     }
 
     /// Shows the notch on its edge, or one status item per provider in the menu bar,
@@ -304,10 +420,111 @@ final class OverlayController: ObservableObject {
         refreshPending = false
     }
 
-    private func applyLiveUsage(_ live: [String: LiveUsage]) {
+    /// A usage request turned off or on in Settings or in the file. Turned off, the
+    /// token copies are deleted here and now, since the app may be quit before the
+    /// next round, and the meters it read are left out of the next scan, which starts
+    /// at once. The round started here drops them in the service too; turned on, it
+    /// asks now and not on the next round of the clock.
+    private func usageRequestsChanged(_ off: Set<String>) {
+        guard off != usageRequestsOff.current else { return }
+
+        // Set and deleted as one step, so a read still under way makes no copy after
+        // the delete (`UsageRequestGate.ifWanted`).
+        let plugins = settingsModel.plugins
+        usageRequestsOff.set(off) { turnedOff in
+            for plugin in plugins where turnedOff.contains(plugin.id) { plugin.discardAllCachedCredentials() }
+        }
+        applyLiveUsage(liveCache)
+        refreshLiveUsage()
+    }
+
+    /// Meters of a provider whose usage request is off now are left out, whichever
+    /// round read them: a round can come back after the owner turned it off.
+    private func applyLiveUsage(_ fetched: [String: LiveUsage]) {
+        let off = usageRequestsOff.current
+        let live = fetched.filter { !off.contains($0.key) || $0.value.gauges.isEmpty }
         guard live != liveCache else { return }
         liveCache = live
+        raiseSpendAlerts(live)
+        raiseRunOutAlerts(live)
         refresh()
+    }
+
+    /// A window newly heading to run out before it resets queues one notice. The
+    /// tracker allows one a window, kept on disk, so a relaunch does not repeat it.
+    private func raiseRunOutAlerts(_ live: [String: LiveUsage]) {
+        guard settings.notices.runOut else { return }
+        var raised: [RunOutAlert] = []
+        // Only logins that are tracked and not hidden, as with spend alerts.
+        for (providerID, usage) in DashboardSnapshot.visible(live, accounts: snapshot.accounts, providersWithHidden: providersWithHidden).sorted(by: { $0.key < $1.key }) {
+            raised += runOutAlerts.ingest(usage.gauges, providerID: providerID, now: .now)
+        }
+        guard !raised.isEmpty else { return }
+        saveRunOutAlerts()
+        runOutQueue += raised
+        showNextCompletionIfNeeded()
+    }
+
+    private func saveRunOutAlerts() {
+        guard let data = try? JSONEncoder().encode(runOutAlerts) else { return }
+        try? FileManager.default.createDirectory(at: runOutAlertsURL.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try? data.write(to: runOutAlertsURL, options: .atomic)
+    }
+
+    /// Spend alerts follow the meters as they arrive. One already on screen keeps its
+    /// place and picks up the newest amounts, or the more severe alert replacing it.
+    private func raiseSpendAlerts(_ live: [String: LiveUsage]) {
+        guard settings.notices.spend else { return }
+        var changed = false
+        // Only logins that are tracked and not hidden. Before the first scan has
+        // found any, that is none; the alerts the last run raised are kept on disk.
+        for (providerID, usage) in DashboardSnapshot.visible(live, accounts: snapshot.accounts, providersWithHidden: providersWithHidden) {
+            // Rolled over as the card shows them, so a reading kept from a month that
+            // has ended raises nothing again.
+            if spendAlerts.ingest(usage.gauges.map { $0.rolledOver(at: .now) }, providerID: providerID) { changed = true }
+        }
+        if changed { saveSpendAlerts() }
+        syncSpendNotice()
+    }
+
+    /// Keeps the alert on screen in line with the alerts: the newest amounts, or a
+    /// more severe alert for the same login, or nothing once its month has ended or
+    /// the setting is off. Run on every scan as well, because a login whose token
+    /// expired sends no readings that would.
+    /// Providers with a login hidden in Settings. Such a login could have owned a
+    /// meter or alert the build before this one stored by name, so none of those is
+    /// tied to a login of the provider by name alone.
+    var providersWithHidden: Set<String> {
+        Set(settings.providers.filter { !$0.value.hiddenAccounts.isEmpty }.keys)
+    }
+
+    private func syncSpendNotice() {
+        if spendAlerts.expire(at: .now) { saveSpendAlerts() }
+        if !snapshot.accounts.isEmpty, spendAlerts.adoptLegacy(accounts: snapshot.accounts, providersWithHidden: providersWithHidden) { saveSpendAlerts() }
+        if let showing = spendNotice {
+            let current = settings.notices.spend ? visibleSpendAlerts.first { $0.providerID == showing.providerID && $0.login == showing.login } : nil
+            if current != showing { spendNotice = current }
+            // A more severe alert taking the place of one nobody clicked is news.
+            if let current, current.kind > showing.kind, settings.notices.sound, announcedSpend.insert(current.id).inserted {
+                NSSound(named: "Sosumi")?.play()
+            }
+            // An empty panel left in front would still catch clicks.
+            if current == nil, completionNotice == nil, runOutNotice == nil { completionPanel?.orderOut(nil) }
+        }
+        showNextCompletionIfNeeded()
+    }
+
+    /// Pending alerts about logins that are tracked and not hidden. An alert about
+    /// a login hidden or a provider turned off since it was raised stays on disk and
+    /// comes back if the login does.
+    private var visibleSpendAlerts: [SpendAlert] {
+        spendAlerts.pending.filter { $0.isAbout(oneOf: snapshot.accounts) }
+    }
+
+    private func saveSpendAlerts() {
+        guard let data = try? JSONEncoder().encode(spendAlerts) else { return }
+        try? FileManager.default.createDirectory(at: spendAlertsURL.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try? data.write(to: spendAlertsURL, options: .atomic)
     }
 
     /// Keeps the notch the same thickness as the Dock, or at the width the settings
@@ -320,7 +537,7 @@ final class OverlayController: ObservableObject {
         if settings.notch.followDock, let dock {
             let mirrored = min(max(Double(dock), 40), 120)
             if abs(mirrored - settings.notch.width) > 0.5 {
-                settingsModel.settings.notch.width = mirrored
+                settingsModel.setAutomatically { $0.notch.width = mirrored }
                 appliedSettings.notch.width = mirrored
             }
         }
@@ -329,14 +546,16 @@ final class OverlayController: ObservableObject {
         guard !isMenuBar else { return }
         positionNotch()
         if let selectedProviderID { positionPopout(for: selectedProviderID) }
+        // A spend alert keeps clear of the notch's width, which just changed.
+        if spendNotice != nil { positionCompletion() }
     }
 
     /// Asks the usage endpoints out of turn, so meters move seconds after a run
     /// finishes instead of on the refresh clock.
     private func refreshLiveUsage(minimumInterval: TimeInterval? = nil) {
         Task { [weak self, liveUsage] in
-            let (accounts, interval) = await MainActor.run { (self?.snapshot.accounts ?? [], self?.settings.advanced.usageRefresh ?? 300) }
-            let live = await liveUsage.refreshIfNeeded(accounts: accounts, interval: interval, minimumInterval: minimumInterval)
+            let (accounts, interval, withHidden) = await MainActor.run { (self?.snapshot.accounts ?? [], self?.settings.advanced.usageRefresh ?? 300, self?.providersWithHidden ?? []) }
+            let live = await liveUsage.refreshIfNeeded(accounts: accounts, interval: interval, minimumInterval: minimumInterval, providersWithHidden: withHidden)
             await MainActor.run { self?.applyLiveUsage(live) }
         }
     }
@@ -366,20 +585,39 @@ final class OverlayController: ObservableObject {
         }
         // An empty list means the stream could not say what changed; scan to be safe.
         guard paths.isEmpty || relevant else { return }
-        refresh()
+        refresh(changed: paths.isEmpty ? nil : paths)
     }
 
-    func refresh() {
+    /// Scans now, or as soon as the running scan allows. `changed` is what the
+    /// watcher reported; every other caller leaves it out, and the scan then walks
+    /// the transcript folders instead of trusting its last walk.
+    func refresh(changed: [String]? = nil) {
+        if let changed, changedPaths.count + changed.count <= Self.changedPathLimit {
+            changedPaths.formUnion(changed)
+        } else {
+            walkDue = true
+        }
+        startScan()
+    }
+
+    private func startScan() {
         // Coalesce instead of dropping: a scan requested while one is running used to
         // be discarded, so a burst of writes could leave the newest state unread.
         guard scanTask == nil else {
             refreshPending = true
             return
         }
+        let changed: Set<String>? = walkDue ? nil : changedPaths
+        walkDue = false
+        changedPaths = []
         scanStartedAt = .now
         scanGeneration += 1
         let generation = scanGeneration
-        let settings = self.settings
+        // The scan picks processes to end only while automatic ending runs, which is
+        // the setting held off by an answering record that cannot be read or says off.
+        var scanned = self.settings
+        scanned.apps.endLingeringProcesses = settingsModel.endsLingeringProcesses
+        let settings = scanned
         let contextWindows = settingsModel.contextWindows
         let knownApps = settingsModel.knownApps
         let plugins = ProviderRegistry.enabled(settings, from: settingsModel.plugins)
@@ -388,7 +626,8 @@ final class OverlayController: ObservableObject {
         let cachedWindows: (granted: Bool, windows: [HostWindow])? = windowCache.flatMap {
             Date.now.timeIntervalSince($0.at) < 5 ? (granted: $0.granted, windows: $0.windows) : nil
         }
-        scanTask = Task { [weak self, scanner] in
+        let listed = extras.listed
+        scanTask = Task { [weak self, scanner, hub = extras.hub] in
             // Releasing the gate is deferred so that every exit path frees it. An
             // early return that left `scanTask` set closed this gate permanently.
             defer { self?.finishScan(generation) }
@@ -403,37 +642,53 @@ final class OverlayController: ObservableObject {
                 let windows = granted ? WorkspaceFocuser.openWindows(apps: apps) : []
                 return (granted, windows, table, dock)
             }.value
-            let discovered = await scanner.scan(.init(settings: settings, contextWindows: contextWindows, table: side.table, now: .now))
+            let evidence = await hub.snapshot()
+            let discovered = await scanner.scan(.init(settings: settings, contextWindows: contextWindows, table: side.table, now: .now, changedPaths: changed, evidence: evidence, listed: listed))
             guard let self, !Task.isCancelled else { return }
             if cachedWindows == nil { windowCache = (Date.now, side.granted, side.windows) }
             if let thickness = side.dock { applyNotchWidth(dock: thickness) }
             if accessibilityGranted != side.granted { accessibilityGranted = side.granted }
             lastTable = side.table
+            endLingering(discovered.lingering, scanned: evidence)
+            let matcher = WindowMatching.Matcher(windows: side.windows)
             let sessions = discovered.sessions.map { session in
-                side.windows.first(where: { WindowMatching.matches($0, session: session) }).map { session.matched(to: $0) } ?? session
+                matcher.window(for: session).map { session.matched(to: $0) } ?? session
             }
             // A session is listed when something shows it is open: a matched window,
             // a live agent process, or recent activity the table could not rule on.
-            let shown = sessions.filter { $0.window != nil || $0.processIdentifier != nil || $0.state != .idle }
+            // A background session is open by being listed.
+            let shown = sessions.filter { $0.window != nil || $0.processIdentifier != nil || $0.state != .idle || $0.isBackground }
+            // Status line readings fill in where the usage endpoint has nothing as new.
+            // Alerts keep to the endpoint's numbers, which are what they were tuned on.
+            let live = evidence.mergingRateLimits(into: liveCache, accounts: discovered.accounts, now: .now)
             let activeSnapshot = DashboardSnapshot(
                 sessions: shown.sorted { $0.lastActive > $1.lastActive },
                 usageSource: sessions,
                 scannedAt: discovered.scannedAt,
                 cachedQuotaFetchedAt: discovered.cachedQuotaFetchedAt,
-                live: liveCache,
-                accounts: discovered.accounts
+                live: DashboardSnapshot.visible(live, accounts: discovered.accounts, providersWithHidden: self.providersWithHidden),
+                accounts: discovered.accounts,
+                openSessionHorizon: discovered.openSessionHorizon,
+                running: discovered.running,
+                sharedSessions: discovered.sharedSessions
             )
             // Publish only real changes: an unchanged snapshot re-rendered every
             // surface on every scan, hidden panels included.
             if !snapshot.isEquivalent(to: activeSnapshot) {
+                logRowsLeaving(snapshot, for: activeSnapshot, scanned: sessions)
                 snapshot = activeSnapshot
                 resizeOpenPopoutIfNeeded()
                 sizeDetachedPanel(placeIfNeeded: false)
                 if isMenuBar { statusItems.sync(providers: providers, model: self, showPercentage: settings.notch.menuBarPercentage) }
             }
-            let notices = completionTracker.ingest(activeSnapshot.sessions).filter {
-                $0.kind == .finished ? settings.notices.finished : settings.notices.waiting
+            // The tracker sees every scanned session, not just the rows: a terminal run
+            // loses its matched process once it goes idle, so its row can leave the
+            // card on the very scan where it finishes, and the notice went with it.
+            let notices = completionTracker.ingest(sessions).filter {
+                $0.kind == .waiting ? settings.notices.waiting : settings.notices.finished
             }
+            // First, so a run notice never hands the panel to an alert whose month is over.
+            syncSpendNotice()
             enqueueCompletions(notices)
             withdrawStaleWaits(in: activeSnapshot.sessions)
             // A session that just stopped working has spent quota, so the meters are
@@ -443,9 +698,76 @@ final class OverlayController: ObservableObject {
                 refreshLiveUsage(minimumInterval: 30)
             }
             lastWorkingIDs = workingIDs
+            syncKeepAwake(sessions)
             firstScanDone = true
+            // The settings as they are now, not as the scan started with: a scan that
+            // began before the owner turned answering off must not turn it back on.
+            extras.sync(self.settings.integrations, answering: self.settingsModel.answering, accounts: discovered.accounts)
             rewatchIfNeeded()
         }
+    }
+
+    /// Logs each row that leaves the card and what the scan made of its session, so a
+    /// row that vanishes and returns can be traced afterwards:
+    /// `log show --predicate 'process == "AgentNotch" AND eventMessage CONTAINS "left the card"'`.
+    private func logRowsLeaving(_ old: DashboardSnapshot, for new: DashboardSnapshot, scanned: [AgentSession]) {
+        for provider in providers {
+            let staying = Set(new.openSessions(for: provider.id).map(\.id))
+            for row in old.openSessions(for: provider.id) where !staying.contains(row.id) {
+                let now = scanned.first { $0.id == row.id }
+                let reason = now.map { "now \($0.state.rawValue), pid \($0.processIdentifier.map(String.init) ?? "-"), window \($0.window == nil ? "none" : "matched")" } ?? "not in the scan"
+                let pid = row.processIdentifier.map(String.init) ?? "-"
+                Log.sessions.notice("\(row.workspaceName, privacy: .public) left the card (was \(row.state.rawValue, privacy: .public), pid \(pid, privacy: .public)): \(reason, privacy: .public)")
+            }
+        }
+    }
+
+    /// Ends the editor processes the scan found left behind. The scan lists them only
+    /// while the setting is on.
+    /// Each process is asked once: one that takes a few seconds to exit is listed
+    /// again by the scans meanwhile, and one that ignores SIGTERM is left to the
+    /// Running sessions window, where force kill is a person's choice.
+    ///
+    /// Each runs on a worker thread: first the check back here, of the setting, the
+    /// evidence heard since the scan and the background listing as they are then
+    /// (`lingeringInUse`); then, with nothing more awaited, the record, file and
+    /// shell checks and the signal (`LingeringProcess.end()`).
+    private func endLingering(_ processes: [LingeringProcess], scanned: SessionEvidenceStore) {
+        // Forgotten only once the process itself is gone; dropping off the list for a
+        // scan, as when its record is touched, is no reason to ask again.
+        if let table = lastTable {
+            let alive = Set(table.processes.compactMap { process in process.startTime.map { "\(process.pid):\($0.timeIntervalSince1970)" } })
+            signalledLingering.formIntersection(alive)
+        }
+        // Asked again now, not as the scan found it: the scan ran with the settings
+        // of when it started, and the setting may have been turned off meanwhile.
+        guard settingsModel.endsLingeringProcesses else { return }
+        let hub = extras.hub
+        for process in processes {
+            let key = "\(process.pid):\(process.startTime.timeIntervalSince1970)"
+            // Also keeps a second scan from checking it while this one is.
+            guard signalledLingering.insert(key).inserted else { continue }
+            Task.detached(priority: .utility) { [weak self] in
+                let ended = await process.end(unlessInUse: { [weak self] in
+                    await self?.lingeringInUse(process, scanned: scanned, hub: hub) ?? true
+                })
+                guard ended else {
+                    // Not asked, so a later scan may find it again and try.
+                    await MainActor.run { _ = self?.signalledLingering.remove(key) }
+                    return
+                }
+                Log.sessions.notice("sent SIGTERM to lingering process \(process.pid, privacy: .public) for session \(process.sessionID, privacy: .public) in \(process.workspace, privacy: .public)")
+            }
+        }
+    }
+
+    /// The last check before a left-behind process is signalled, made as late as
+    /// possible: the setting still on, and nothing heard or listed showing the
+    /// session in use (`LingeringProcess.isInUse`).
+    private func lingeringInUse(_ process: LingeringProcess, scanned: SessionEvidenceStore, hub: SessionEvidenceHub) async -> Bool {
+        let latest = await hub.snapshot()
+        guard settingsModel.endsLingeringProcesses else { return true }
+        return process.isInUse(evidence: latest, scanned: scanned, listed: extras.listed, now: .now)
     }
 
     /// Everything cached is suspect after sleep: windows, the Dock, the directories
@@ -462,7 +784,8 @@ final class OverlayController: ObservableObject {
         windowCache = nil
         positionNotch()
         if let selectedProviderID { positionPopout(for: selectedProviderID) }
-        if completionNotice != nil { positionCompletion() }
+        if completionNotice != nil || runOutNotice != nil || spendNotice != nil { positionCompletion() }
+        if !extras.approvalRequests.isEmpty { positionApproval() }
         if welcomeVisible { positionWelcome() }
         if let detachedPanel, detachedPanel.isVisible, let screen = NSScreen.screens.first(where: { $0.frame.intersects(detachedPanel.frame) }) ?? NSScreen.main {
             var frame = detachedPanel.frame
@@ -478,10 +801,21 @@ final class OverlayController: ObservableObject {
     /// replacement.
     private func finishScan(_ generation: Int) {
         guard generation == scanGeneration else { return }
+        // A working agent writes its transcript several times a second, and each
+        // write started another walk of every transcript folder the moment the last
+        // one ended. The gate stays shut until scans are `scanSpacing` apart.
+        let wait = Self.scanSpacing - Date.now.timeIntervalSince(scanStartedAt)
+        guard wait <= 0 else {
+            scanTask = Task { [weak self] in
+                try? await Task.sleep(for: .seconds(wait))
+                self?.finishScan(generation)
+            }
+            return
+        }
         scanTask = nil
         guard refreshPending else { return }
         refreshPending = false
-        refresh()
+        startScan()
     }
 
     func setNotchHover(_ isHovering: Bool) {
@@ -568,6 +902,28 @@ final class OverlayController: ObservableObject {
 
     func showSettings() {
         settingsWindow.show(model: self)
+    }
+
+    func showRunningSessions() {
+        runningWindow.show(model: self)
+    }
+
+    /// Ends one session's process, then rescans twice so the list catches up with
+    /// a process that takes a moment to exit.
+    @discardableResult
+    func end(_ running: RunningSession, force: Bool = false) -> Bool {
+        let ended = running.process.end(force: force)
+        if ended {
+            let signal = force ? "SIGKILL" : "SIGTERM"
+            Log.sessions.notice("sent \(signal, privacy: .public) to process \(running.process.pid, privacy: .public) for session \(running.session.id, privacy: .public) in \(running.process.workingDirectory, privacy: .public)")
+        }
+        Task { [weak self] in
+            for delay in [1.0, 3.0] {
+                try? await Task.sleep(for: .seconds(delay))
+                self?.refresh()
+            }
+        }
+        return ended
     }
 
     private func makeDetachedPanel() -> NSPanel {
@@ -662,8 +1018,8 @@ final class OverlayController: ObservableObject {
     @objc private func handleRefresh() {
         Task { [weak self, liveUsage] in
             await liveUsage.resetCredentialBackoff()
-            let (accounts, interval) = await MainActor.run { (self?.snapshot.accounts ?? [], self?.settings.advanced.usageRefresh ?? 300) }
-            let live = await liveUsage.refreshIfNeeded(accounts: accounts, interval: interval)
+            let (accounts, interval, withHidden) = await MainActor.run { (self?.snapshot.accounts ?? [], self?.settings.advanced.usageRefresh ?? 300, self?.providersWithHidden ?? []) }
+            let live = await liveUsage.refreshIfNeeded(accounts: accounts, interval: interval, providersWithHidden: withHidden)
             await MainActor.run { self?.applyLiveUsage(live) }
         }
         windowCache = nil
@@ -677,6 +1033,30 @@ final class OverlayController: ObservableObject {
         guard let completionNotice else { return }
         focus(completionNotice.session)
         dismissCompletion()
+    }
+
+    /// A run notice goes to its session; a run-out notice or a spend alert is
+    /// dismissed, which for a spend alert is the one thing that takes it off the screen.
+    func pressNotice() {
+        if completionNotice != nil {
+            focusCompletion()
+        } else if runOutNotice != nil {
+            dismissRunOutNotice()
+        } else {
+            dismissSpendNotice()
+        }
+    }
+
+    private func dismissSpendNotice() {
+        guard let alert = spendNotice else { return }
+        spendAlerts.dismiss(alert.id)
+        saveSpendAlerts()
+        spendNotice = nil
+        DispatchQueue.main.asyncAfter(deadline: .now() + Self.exitDuration) { [weak self] in
+            guard let self, self.completionNotice == nil, self.runOutNotice == nil, self.spendNotice == nil else { return }
+            self.completionPanel?.orderOut(nil)
+            self.showNextCompletionIfNeeded()
+        }
     }
 
     func requestAccessibility() {
@@ -753,11 +1133,26 @@ final class OverlayController: ObservableObject {
     }
 
     private func showNextCompletionIfNeeded() {
-        guard completionNotice == nil, !completionQueue.isEmpty else { return }
+        // A permission card has the screen to itself; notices wait until it is gone.
+        guard completionNotice == nil, runOutNotice == nil, extras.approvalRequests.isEmpty else { return }
+        guard !completionQueue.isEmpty else {
+            // A window that has reset while its notice waited is about nothing now.
+            runOutQueue.removeAll { !settings.notices.runOut || $0.resetsAt <= .now }
+            if runOutQueue.isEmpty { showSpendNoticeIfNeeded() } else { showRunOutNotice() }
+            return
+        }
+        // A run notice is brief, so it goes first and a spend alert returns after it.
+        spendNotice = nil
         completionNotice = completionQueue.removeFirst()
         positionCompletion()
         completionPanel?.orderFrontRegardless()
-        if settings.notices.sound { NSSound(named: completionNotice?.kind == .waiting ? "Tink" : "Glass")?.play() }
+        if settings.notices.sound, let notice = completionNotice {
+            // Where the person is looking takes an AX read, so the sound follows it.
+            Task { [weak self] in
+                guard let self, await !self.soundIsQuiet(for: notice.session) else { return }
+                NSSound(named: notice.kind == .waiting ? "Tink" : "Glass")?.play()
+            }
+        }
         completionDismissTask?.cancel()
         // A request for input is worth more of the screen's time than a finish.
         let seconds = completionNotice?.kind == .waiting ? settings.notices.waitingSeconds : settings.notices.finishedSeconds
@@ -768,13 +1163,199 @@ final class OverlayController: ObservableObject {
         }
     }
 
+    /// Brief, after any run notice, on the waiting notice's timer: like a request
+    /// for input it asks for a decision, not just a look.
+    private func showRunOutNotice() {
+        spendNotice = nil
+        runOutNotice = runOutQueue.removeFirst()
+        positionCompletion()
+        completionPanel?.orderFrontRegardless()
+        if settings.notices.sound { NSSound(named: "Sosumi")?.play() }
+        completionDismissTask?.cancel()
+        let seconds = settings.notices.waitingSeconds
+        completionDismissTask = Task { [weak self] in
+            try? await Task.sleep(for: .seconds(seconds))
+            guard !Task.isCancelled else { return }
+            self?.dismissRunOutNotice()
+        }
+    }
+
+    private func dismissRunOutNotice() {
+        completionDismissTask?.cancel()
+        runOutNotice = nil
+        DispatchQueue.main.asyncAfter(deadline: .now() + Self.exitDuration) { [weak self] in
+            guard let self, self.completionNotice == nil, self.runOutNotice == nil, self.spendNotice == nil else { return }
+            self.completionPanel?.orderOut(nil)
+            self.showNextCompletionIfNeeded()
+        }
+    }
+
+    /// No timer: only a click takes it down.
+    private func showSpendNoticeIfNeeded() {
+        guard spendNotice == nil, settings.notices.spend, let alert = visibleSpendAlerts.first else { return }
+        spendNotice = alert
+        positionCompletion()
+        completionPanel?.orderFrontRegardless()
+        if settings.notices.sound, announcedSpend.insert(alert.id).inserted { NSSound(named: "Sosumi")?.play() }
+    }
+
     private func dismissCompletion() {
         completionDismissTask?.cancel()
         completionNotice = nil
         DispatchQueue.main.asyncAfter(deadline: .now() + Self.exitDuration) { [weak self] in
-            self?.completionPanel?.orderOut(nil)
-            self?.showNextCompletionIfNeeded()
+            // A spend alert that came up meanwhile shares the panel and has no timer
+            // to bring it back.
+            guard let self, self.completionNotice == nil, self.runOutNotice == nil, self.spendNotice == nil else { return }
+            self.completionPanel?.orderOut(nil)
+            self.showNextCompletionIfNeeded()
         }
+    }
+
+    // MARK: Small extras
+
+    /// Holds one idle-sleep assertion while the setting is on and a session works,
+    /// and lets it go the moment either stops. Display sleep and lid-close sleep are
+    /// left alone.
+    private func syncKeepAwake(_ sessions: [AgentSession]) {
+        let wanted = KeepAwake.wanted(enabled: settings.extras.keepAwake, sessions: sessions)
+        if wanted, awakeActivity == nil {
+            awakeActivity = ProcessInfo.processInfo.beginActivity(options: [.idleSystemSleepDisabled], reason: "An AI coding agent is working")
+        } else if !wanted, let activity = awakeActivity {
+            ProcessInfo.processInfo.endActivity(activity)
+            awakeActivity = nil
+        }
+    }
+
+    /// Asks the status pages while outage marks are on; the service itself keeps each
+    /// page to one request per ten minutes. Off, nothing is asked and nothing shown.
+    private func syncOutages() {
+        guard settings.extras.outageBadges else {
+            outageTask?.cancel()
+            outageTask = nil
+            if !outages.isEmpty { outages = [:] }
+            Task { [statusService] in await statusService.reset() }
+            return
+        }
+        guard outageTask == nil else { return }
+        outageTask = Task { [weak self, statusService] in
+            while !Task.isCancelled {
+                let ids = await MainActor.run { Set(self?.providers.map(\.id) ?? []) }
+                let found = await statusService.outages(for: ids)
+                guard !Task.isCancelled else { return }
+                await MainActor.run {
+                    guard let self, self.settings.extras.outageBadges, found != self.outages else { return }
+                    self.outages = found
+                }
+                try? await Task.sleep(for: .seconds(60))
+            }
+        }
+    }
+
+    /// A notice about a session the person is looking at needs no sound. Its window
+    /// in front counts when the scan matched one; otherwise its app in front does.
+    private func soundIsQuiet(for session: AgentSession) async -> Bool {
+        let process = ApprovalGate.process(for: session, running: snapshot.running, shared: snapshot.sharedSessions)
+        return await ApprovalGate.quietsSound(front: WorkspaceFocuser.front(of: session, process: process), windowKnown: session.window != nil)
+    }
+
+    // MARK: Permission card
+
+    /// The session a request came from: the transcript session with its id, of the
+    /// login it names when the scan knows that login's name.
+    private func session(for sessionID: String, home: String) -> AgentSession? {
+        let account = snapshot.accounts.first { $0.providerID == "claude" && Bridge.sameLogin($0.home.path, home) }
+        return snapshot.sessions.first { session in
+            session.id == "claude:\(sessionID)" && (account == nil || session.account == nil || session.account == account?.name)
+        }
+    }
+
+    /// Where the person is looking relative to the session that asked. A session the
+    /// scan has not seen yet, or cannot tie to that login for certain, is not known,
+    /// and its prompt is left to Claude.
+    private func front(ofSession sessionID: String, home: String) async -> ApprovalGate.Front {
+        guard let session = ApprovalGate.session(sessionID, home: home, sessions: snapshot.sessions, accounts: snapshot.accounts) else { return .unknown }
+        let process = ApprovalGate.process(for: session, running: snapshot.running, shared: snapshot.sharedSessions)
+        return await WorkspaceFocuser.front(of: session, process: process)
+    }
+
+    /// The login's name, when there is more than one Claude login to tell apart. The
+    /// folder the request runs in comes from the request itself, in full, never from
+    /// the scan.
+    func approvalAccount(for request: ApprovalRequest) -> String? {
+        let accounts = snapshot.accounts.filter { $0.providerID == "claude" }
+        let account = accounts.first { Bridge.sameLogin($0.home.path, request.home) }
+        return accounts.count > 1 ? account?.name : nil
+    }
+
+    /// A button on the card. "Answer in Claude" also brings the session's window
+    /// forward, where Claude is about to ask. A decided prompt drops the waiting notice
+    /// queued for it, which would be about nothing.
+    func answerApproval(_ answer: ApprovalBroker.Answer, for request: ApprovalRequest) {
+        extras.answer(answer, for: request)
+        let sessionID = "claude:\(request.sessionID)"
+        if answer == .answerInClaude {
+            if let session = session(for: request.sessionID, home: request.home) { focus(session) }
+        } else {
+            completionQueue.removeAll { $0.kind == .waiting && $0.session.id == sessionID }
+        }
+    }
+
+    /// Shows the card for the oldest waiting request, or takes it down and lets the
+    /// notices that waited behind it come back.
+    private func approvalsChanged() {
+        guard let approvalPanel else { return }
+        if extras.approvalRequests.isEmpty {
+            DispatchQueue.main.asyncAfter(deadline: .now() + Self.exitDuration) { [weak self] in
+                guard let self, self.extras.approvalRequests.isEmpty else { return }
+                approvalPanel.orderOut(nil)
+                if self.completionNotice != nil || self.runOutNotice != nil || self.spendNotice != nil {
+                    self.positionCompletion()
+                    self.completionPanel?.orderFrontRegardless()
+                } else {
+                    self.showNextCompletionIfNeeded()
+                }
+            }
+            return
+        }
+        let wasShowing = approvalPanel.isVisible
+        completionPanel?.orderOut(nil)
+        positionApproval()
+        approvalPanel.orderFrontRegardless()
+        if !wasShowing, settings.notices.sound { NSSound(named: "Tink")?.play() }
+    }
+
+    /// Beside the notch on a side edge, clear of an open card; under Claude's ring on
+    /// the top edge; under Claude's item in the menu bar.
+    private func positionApproval() {
+        guard let approvalPanel else { return }
+        let itemFrame = isMenuBar ? (statusItems.buttonFrame(for: "claude") ?? statusItems.firstButtonFrame) : nil
+        guard let screen = screen(containing: itemFrame) else { return }
+        let visible = screen.visibleFrame
+        let size = NSSize(width: ApprovalMetrics.width, height: ApprovalMetrics.height)
+        let popout = popoutPanel?.isVisible == true ? popoutPanel?.frame : nil
+        func clampedX(_ x: CGFloat) -> CGFloat { min(max(x, visible.minX + 8), visible.maxX - size.width - 8) }
+        func clampedY(_ y: CGFloat) -> CGFloat { min(max(y, visible.minY + 8), visible.maxY - size.height - 8) }
+        let frame: NSRect
+        switch placement {
+        case .menuBar:
+            let anchor = itemFrame ?? NSRect(x: visible.maxX - 40, y: visible.maxY, width: 24, height: 22)
+            frame = NSRect(x: clampedX(anchor.midX - size.width / 2), y: clampedY(min(anchor.minY, visible.maxY) - size.height - 6), width: size.width, height: size.height)
+        case .top:
+            let index = providers.firstIndex { $0.id == "claude" } ?? 0
+            let anchor = topRingCenter(index: index, on: screen)
+            var top = anchor.y - Self.completionGap
+            if let popout { top = min(top, popout.minY - Self.completionGap) }
+            frame = NSRect(x: clampedX(anchor.x - size.width / 2), y: clampedY(top - size.height), width: size.width, height: size.height)
+        case .left:
+            var leading = visible.minX + notchSize.width + Self.completionGap
+            if let popout { leading = max(leading, popout.maxX + Self.completionGap) }
+            frame = NSRect(x: clampedX(leading), y: clampedY(notchCenterY(in: visible) - size.height / 2), width: size.width, height: size.height)
+        case .right:
+            var trailing = visible.maxX - notchSize.width - Self.completionGap
+            if let popout { trailing = min(trailing, popout.minX - Self.completionGap) }
+            frame = NSRect(x: clampedX(trailing - size.width), y: clampedY(notchCenterY(in: visible) - size.height / 2), width: size.width, height: size.height)
+        }
+        set(approvalPanel, frame: frame)
     }
 
     /// First launch on an edge: slide the notch out and point at it, since a notch
@@ -803,7 +1384,7 @@ final class OverlayController: ObservableObject {
     }
 
     private func markWelcomeShown() {
-        settingsModel.settings.welcomeShown = true
+        settingsModel.setAutomatically { $0.welcomeShown = true }
         appliedSettings.welcomeShown = true
     }
 
@@ -944,11 +1525,13 @@ final class OverlayController: ObservableObject {
     }
 
     /// Places the notice clear of whatever the overlay is showing on this edge, once,
-    /// as it appears. It is deliberately never moved again: a target that moves
-    /// while it is being aimed at is worse than one that briefly overlaps.
+    /// as it appears. It is deliberately not moved while it is up: a target that moves
+    /// while it is being aimed at is worse than one that briefly overlaps. A spend
+    /// alert, which stays up, is the exception when the placement or the notch's
+    /// width changes under it.
     private func positionCompletion() {
-        guard let completionPanel, let notice = completionNotice else { return }
-        let itemFrame = isMenuBar ? (statusItems.buttonFrame(for: notice.session.providerID) ?? statusItems.firstButtonFrame) : nil
+        guard let completionPanel, let providerID = completionNotice?.session.providerID ?? runOutNotice?.providerID ?? spendNotice?.providerID else { return }
+        let itemFrame = isMenuBar ? (statusItems.buttonFrame(for: providerID) ?? statusItems.firstButtonFrame) : nil
         guard let screen = screen(containing: itemFrame) else { return }
         let visible = screen.visibleFrame
         let size = ToastMetrics.size(tail: tail)
@@ -962,7 +1545,7 @@ final class OverlayController: ObservableObject {
         }
         if isTop {
             // Under the provider's ring on the bar, clear of an open card, tail up.
-            let index = providers.firstIndex { $0.id == notice.session.providerID } ?? 0
+            let index = providers.firstIndex { $0.id == providerID } ?? 0
             let anchor = topRingCenter(index: index, on: screen)
             var top = anchor.y - 2
             if let popoutPanel, popoutPanel.isVisible { top = min(top, popoutPanel.frame.minY - Self.completionGap) }
@@ -972,13 +1555,16 @@ final class OverlayController: ObservableObject {
             return
         }
         let x: CGFloat
+        // A spend alert stays up until clicked, so it keeps clear of the notch at its
+        // revealed width even while hidden, or it would cover the rings once revealed.
+        let clearOfNotch = spendNotice != nil && completionNotice == nil ? notchSize.width + Self.completionGap : 10
         if placement == .left {
-            var leading = visible.minX + 10
+            var leading = visible.minX + clearOfNotch
             if let notchPanel, notchPanel.isVisible, notchVisible { leading = max(leading, notchPanel.frame.maxX + Self.completionGap) }
             if let popoutPanel, popoutPanel.isVisible { leading = max(leading, popoutPanel.frame.maxX + Self.completionGap) }
             x = min(leading, visible.maxX - size.width - 10)
         } else {
-            var trailing = visible.maxX - 10
+            var trailing = visible.maxX - clearOfNotch
             if let notchPanel, notchPanel.isVisible, notchVisible { trailing = min(trailing, notchPanel.frame.minX - Self.completionGap) }
             if let popoutPanel, popoutPanel.isVisible { trailing = min(trailing, popoutPanel.frame.minX - Self.completionGap) }
             x = max(trailing - size.width, visible.minX + 10)

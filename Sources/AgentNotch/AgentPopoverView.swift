@@ -7,8 +7,9 @@ enum PopoutMetrics {
     static let width: CGFloat = 396
     /// Extra width the tail occupies; reclaimed when the card is detached.
     static let tailAllowance: CGFloat = 14
-    static let maximumMeters = 6
-    static let maximumSessions = 5
+    /// Four logins of three meters each: past their height the meters scroll.
+    static let maximumMeters = 12
+    static let maximumSessions = 10
 
     private static let base: CGFloat = 133
     private static let meterRow: CGFloat = 51
@@ -16,34 +17,72 @@ enum PopoutMetrics {
     private static let sessionRow: CGFloat = 41
     private static let sessionGap: CGFloat = 2
     private static let overflowRow: CGFloat = 18
+    private static let runningRow: CGFloat = 30
     private static let groupHeaderHeight: CGFloat = 17
     /// Two accounts mean twice the meters, so grouped cards use a one-line meter.
     private static let compactMeterRow: CGFloat = 22
     private static let compactMeterGap: CGFloat = 9
+    /// A compact meter's forecast line, with the gap above it.
+    private static let forecastLine: CGFloat = 13
+    private static let forecastGap: CGFloat = 2
 
-    static func height(meters: Int, sessions: Int, overflow: Bool, groups: Int = 0) -> CGFloat {
-        let meterCount = CGFloat(min(max(meters, 1), maximumMeters))
-        let sessionCount = CGFloat(min(max(sessions, 1), maximumSessions))
-        let sessionBlock = sessionCount * sessionRow + (sessionCount - 1) * sessionGap + (overflow ? overflowRow : 0)
-        guard groups > 1 else {
-            return base + meterCount * meterRow + (meterCount - 1) * meterGap + sessionBlock
-        }
+    /// The meters' part of the card. `meters` counts rows, so in a grouped card a
+    /// spend meter's pace row is one more; `forecasts` counts compact meters with a
+    /// forecast line under them.
+    static func meterBlock(meters: Int, groups: Int, forecasts: Int = 0) -> CGFloat {
+        let meterCount = CGFloat(max(meters, 1))
+        guard groups > 1 else { return meterCount * meterRow + (meterCount - 1) * meterGap }
         // Grouped cards are one flat VStack of headers and compact rows, so every
         // child shares the same gap; counting them separately over-allocated.
         let children = CGFloat(groups) + meterCount
-        return base + CGFloat(groups) * groupHeaderHeight + meterCount * compactMeterRow + (children - 1) * compactMeterGap + sessionBlock
+        return CGFloat(groups) * groupHeaderHeight + meterCount * compactMeterRow + (children - 1) * compactMeterGap + CGFloat(forecasts) * (forecastLine + forecastGap)
     }
 
-    static let maximumHeight = height(meters: maximumMeters, sessions: maximumSessions, overflow: true, groups: 2) + tailAllowance
+    /// The tallest the meters' part gets. Past it the meters scroll inside it rather
+    /// than the card growing or a meter being dropped. It is the height of the
+    /// largest card before forecasts, four logins of three meters, which the old
+    /// cut at twelve meters held every card to.
+    static let maximumMeterBlock = meterBlock(meters: maximumMeters, groups: 4)
+
+    static func height(meters: Int, sessions: Int, overflow: Bool, running: Bool = false, groups: Int = 0, forecasts: Int = 0) -> CGFloat {
+        let sessionCount = CGFloat(min(max(sessions, 1), maximumSessions))
+        let sessionBlock = sessionCount * sessionRow + (sessionCount - 1) * sessionGap + (overflow ? overflowRow : 0) + (running ? runningRow : 0)
+        let meters = min(meterBlock(meters: meters, groups: groups, forecasts: forecasts), maximumMeterBlock)
+        return base + meters + sessionBlock
+    }
+
+    static let maximumHeight = height(meters: maximumMeters, sessions: maximumSessions, overflow: true, running: true, groups: 4) + tailAllowance
+
+    /// A compact meter gets a forecast line when, as of the snapshot, there is
+    /// something to forecast. Judged at the snapshot's time, not the clock's, so the
+    /// card and its panel, sized at different moments, always agree on its height.
+    static func showsForecastLine(_ gauge: UsageGauge, in snapshot: DashboardSnapshot) -> Bool {
+        gauge.forecast(at: snapshot.scannedAt) != nil
+    }
+
+    /// What the meters' part is made of: rows, logins, and forecast lines.
+    private static func meterLayout(for providerID: String, in snapshot: DashboardSnapshot) -> (rows: Int, groups: Int, forecasts: Int) {
+        let quotas = snapshot.quotaGauges(for: providerID)
+        let groups = Set(quotas.compactMap(\.groupKey)).count
+        guard groups > 1 else { return (quotas.count, 0, 0) }
+        let paceRows = quotas.filter { $0.spend != nil }.count
+        let forecasts = quotas.filter { showsForecastLine($0, in: snapshot) }.count
+        return (quotas.count + paceRows, groups, forecasts)
+    }
+
+    /// True when the meters are taller than `maximumMeterBlock` and scroll.
+    static func metersScroll(for providerID: String, in snapshot: DashboardSnapshot) -> Bool {
+        let layout = meterLayout(for: providerID, in: snapshot)
+        return meterBlock(meters: layout.rows, groups: layout.groups, forecasts: layout.forecasts) > maximumMeterBlock
+    }
 
     /// The card body without any tail.
     static func size(for providerID: String, in snapshot: DashboardSnapshot) -> CGSize {
-        let quotas = Array(snapshot.quotaGauges(for: providerID).prefix(maximumMeters))
-        let groups = Set(quotas.compactMap(\.group)).count
+        let layout = meterLayout(for: providerID, in: snapshot)
         let open = snapshot.openSessions(for: providerID).count
         return CGSize(
             width: width - tailAllowance,
-            height: height(meters: quotas.count, sessions: min(open, maximumSessions), overflow: open > maximumSessions, groups: groups > 1 ? groups : 0)
+            height: height(meters: layout.rows, sessions: min(open, maximumSessions), overflow: open > maximumSessions, running: !snapshot.running(for: providerID).isEmpty, groups: layout.groups, forecasts: layout.forecasts)
         )
     }
 
@@ -98,18 +137,22 @@ struct ProviderPopout: View {
     private var tint: Color { Palette.color(plugin.accent) }
 
     /// Only account-wide meters belong here. Context is per session and is shown on
-    /// each workspace row instead.
+    /// each workspace row instead. All of them: past `maximumMeterBlock` they scroll.
     private var quotas: [UsageGauge] {
-        Array(model.snapshot.quotaGauges(for: plugin.id).prefix(PopoutMetrics.maximumMeters))
+        model.snapshot.quotaGauges(for: plugin.id)
     }
 
-    /// Meters grouped by account, in the order the accounts were discovered.
-    private func meterGroups(for quotas: [UsageGauge]) -> [(name: String?, gauges: [UsageGauge])] {
-        let names = quotas.compactMap(\.group)
-        guard Set(names).count > 1 else { return [(nil, quotas)] }
+    /// Meters grouped by account, in the order they come, which is alphabetical.
+    /// Grouped by the login's id, so two logins with one name are two groups.
+    private func meterGroups(for quotas: [UsageGauge]) -> [(key: String?, name: String?, gauges: [UsageGauge])] {
+        let keys = quotas.compactMap(\.groupKey)
+        guard Set(keys).count > 1 else { return [(nil, nil, quotas)] }
         var order: [String] = []
-        for name in names where !order.contains(name) { order.append(name) }
-        return order.map { name in (name, quotas.filter { $0.group == name }) }
+        for key in keys where !order.contains(key) { order.append(key) }
+        return order.map { key in
+            let gauges = quotas.filter { $0.groupKey == key }
+            return (key, gauges.first?.group ?? key, gauges)
+        }
     }
 
     private var openSessions: [AgentSession] { model.snapshot.openSessions(for: plugin.id) }
@@ -126,29 +169,21 @@ struct ProviderPopout: View {
         let quotas = self.quotas
         let groups = meterGroups(for: quotas)
         let isGrouped = groups.count > 1
+        let stale = model.snapshot.staleAccounts(for: plugin.id)
         let open = openSessions
         let tailSide: TailSide? = tailRatio == nil ? nil : tail
         let size = PopoutMetrics.frame(for: plugin.id, in: model.snapshot, tail: tailSide)
         return VStack(alignment: .leading, spacing: 0) {
-            header
-            VStack(alignment: .leading, spacing: isGrouped ? 9 : 14) {
-                if quotas.isEmpty {
-                    noQuota
-                } else {
-                    ForEach(groups, id: \.name) { group in
-                        if let name = group.name {
-                            HStack(spacing: 8) {
-                                Text(name.capitalized)
-                                    .font(.system(size: 13.5, weight: .bold, design: .rounded))
-                                    .foregroundStyle(Palette.primaryText)
-                                Spacer(minLength: 6)
-                            }
-                            .frame(height: 17)
-                        }
-                        ForEach(group.gauges) { gauge in
-                            MeterRow(gauge: gauge, compact: isGrouped)
-                        }
+            // One login has no group header, so its tag sits in the card's.
+            header(stale: isGrouped ? nil : quotas.first?.groupKey.flatMap { stale[$0] })
+            Group {
+                if PopoutMetrics.metersScroll(for: plugin.id, in: model.snapshot) {
+                    ScrollView(.vertical) {
+                        meters(quotas: quotas, groups: groups, stale: stale)
                     }
+                    .frame(height: PopoutMetrics.maximumMeterBlock)
+                } else {
+                    meters(quotas: quotas, groups: groups, stale: stale)
                 }
             }
             .padding(.top, 18)
@@ -167,12 +202,75 @@ struct ProviderPopout: View {
         .liquidGlass(CardShape(tailRatio: tailRatio, tail: tail), tint: tint, scrim: 0.46)
     }
 
-    private var header: some View {
+    private func meters(quotas: [UsageGauge], groups: [(key: String?, name: String?, gauges: [UsageGauge])], stale: [String: StaleAccount]) -> some View {
+        let isGrouped = groups.count > 1
+        return VStack(alignment: .leading, spacing: isGrouped ? 9 : 14) {
+            if quotas.isEmpty {
+                noQuota
+            } else {
+                ForEach(groups, id: \.key) { group in
+                    // A login whose one meter has no reset, such as an Enterprise
+                    // seat's monthly spend, names it in its header, which leaves the
+                    // row room for the amounts.
+                    let soleWindow = group.gauges.count == 1 && group.gauges[0].spend != nil ? group.gauges.first : nil
+                    if let key = group.key, let name = group.name {
+                        HStack(spacing: 8) {
+                            Text(name.capitalized)
+                                .font(.system(size: 13.5, weight: .bold, design: .rounded))
+                                .foregroundStyle(Palette.primaryText)
+                            staleTag(stale[key])
+                            Spacer(minLength: 6)
+                            if let soleWindow {
+                                Text(soleWindow.label)
+                                    .font(.system(size: 11, weight: .medium))
+                                    .foregroundStyle(Palette.tertiaryText)
+                            }
+                        }
+                        .frame(height: 17)
+                    }
+                    ForEach(group.gauges) { gauge in
+                        MeterRow(
+                            gauge: gauge,
+                            compact: isGrouped,
+                            amountsOnly: soleWindow != nil,
+                            forecastLine: isGrouped && PopoutMetrics.showsForecastLine(gauge, in: model.snapshot)
+                        )
+                        if isGrouped, let spend = gauge.spend {
+                            PaceRow(spend: spend)
+                        }
+                    }
+                }
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    /// Marks a login whose meters are old. A refresh can miss once, to a rate limit,
+    /// without that being worth a mark; a quarter of an hour of misses is.
+    @ViewBuilder
+    private func staleTag(_ old: StaleAccount?) -> some View {
+        if let old, Date.now.timeIntervalSince(old.since) > 15 * 60 {
+            Text("updated \(old.since.relativeAgentDescription)")
+                .font(.system(size: 10, weight: .semibold))
+                .foregroundStyle(Palette.tertiaryText)
+                .padding(.horizontal, 5)
+                .padding(.vertical, 1.5)
+                .background(.white.opacity(0.09), in: Capsule())
+                .lineLimit(1)
+                .fixedSize()
+                .help("No new numbers since \(old.since.formatted(date: .abbreviated, time: .shortened)): \(old.reason).")
+        }
+    }
+
+    private func header(stale: StaleAccount?) -> some View {
         HStack(spacing: 10) {
             AgentBrandMark(glyph: plugin.glyphPathData, name: plugin.displayName, size: 19, color: Palette.primaryText)
             Text("\(plugin.displayName) Usage")
                 .font(.system(size: 16, weight: .bold, design: .rounded))
                 .foregroundStyle(Palette.primaryText)
+            staleTag(stale)
+            extrasTag
+            outageTag
             Spacer(minLength: 8)
             CardControl(symbol: "gearshape", help: "Settings", action: model.showSettings)
             if !detached {
@@ -188,6 +286,42 @@ struct ProviderPopout: View {
             }
         }
         .frame(height: 22)
+    }
+
+    /// Marks a problem with the opt-in status line or events, such as the helper gone
+    /// after the app moved. Pressing it opens Settings, where Repair is.
+    @ViewBuilder
+    private var extrasTag: some View {
+        let problems = plugin.id == "claude" ? model.integrationProblems : []
+        if !problems.isEmpty {
+            Text("needs repair")
+                .font(.system(size: 10, weight: .semibold))
+                .foregroundStyle(Palette.warn)
+                .padding(.horizontal, 5)
+                .padding(.vertical, 1.5)
+                .background(.white.opacity(0.09), in: Capsule())
+                .lineLimit(1)
+                .fixedSize()
+                .help(problems.joined(separator: "\n"))
+                .pressToActivate(model.showSettings)
+        }
+    }
+
+    /// The provider's own status page says a part of the service is not working.
+    /// Shown only while outage marks are on.
+    @ViewBuilder
+    private var outageTag: some View {
+        if let outage = model.outages[plugin.id] {
+            Text(verbatim: outage.text)
+                .font(.system(size: 10, weight: .semibold))
+                .foregroundStyle(outage.level >= .partial ? Palette.critical : Palette.warn)
+                .padding(.horizontal, 5)
+                .padding(.vertical, 1.5)
+                .background(.white.opacity(0.09), in: Capsule())
+                .lineLimit(1)
+                .fixedSize()
+                .help("From \(plugin.displayName)'s public status page.")
+        }
     }
 
     private var noQuota: some View {
@@ -244,6 +378,36 @@ struct ProviderPopout: View {
                     }
                 }
             }
+            runningSessions
+        }
+    }
+
+    /// Opens the list of every running process, including the ones the card folded away.
+    @ViewBuilder
+    private var runningSessions: some View {
+        let running = model.snapshot.running(for: plugin.id).count
+        let background = model.snapshot.background(for: plugin.id).count
+        if running > 0 {
+            HoverRow(action: model.showRunningSessions) {
+                HStack(spacing: 8) {
+                    Image(systemName: "memorychip")
+                        .font(.system(size: 10.5, weight: .semibold))
+                        .foregroundStyle(Palette.tertiaryText)
+                    Text("Running sessions")
+                        .font(.system(size: 11.5, weight: .semibold))
+                        .foregroundStyle(Palette.secondaryText)
+                    Spacer(minLength: 6)
+                    Text(background > 0 ? "\(background) in the background" : "\(running) running")
+                        .font(.system(size: 11, weight: .medium))
+                        .foregroundStyle(background > 0 ? Palette.warn : Palette.tertiaryText)
+                    Image(systemName: "chevron.right")
+                        .font(.system(size: 9, weight: .bold))
+                        .foregroundStyle(Palette.tertiaryText)
+                }
+                .frame(height: 16)
+            }
+            .help("See every running session and end the ones you no longer need")
+            .padding(.top, 4)
         }
     }
 
@@ -290,6 +454,7 @@ private struct SessionRow: View {
     }
 
     private var sourceSymbol: String {
+        if session.isBackground { return "moon.stars" }
         switch session.source {
         case .editor: return "macwindow"
         case .terminal: return "terminal"
@@ -302,7 +467,7 @@ private struct SessionRow: View {
     }
 
     private var subtitle: String {
-        [session.shortModelName, context.map { "\($0.detail) context" }]
+        [session.title, session.shortModelName, context.map { "\($0.detail) context" }]
             .compactMap { $0 }
             .joined(separator: " · ")
     }
@@ -313,7 +478,7 @@ private struct SessionRow: View {
             .pressToActivate(onSelect)
             .onHover { hovering = $0 }
             .animation(.easeOut(duration: 0.14), value: hovering)
-            .help("Focus \(session.workspaceName) in \(hostName)")
+            .help(session.isBackground ? "\(session.workspaceName), running in the background" : "Focus \(session.workspaceName) in \(hostName)")
     }
 
     private var rowContent: some View {
@@ -393,15 +558,41 @@ struct CardControl: View {
 private struct MeterRow: View {
     let gauge: UsageGauge
     var compact = false
+    /// The compact row shows the amounts in place of the name, which its group's header carries.
+    var amountsOnly = false
+    /// The compact row has a line under it for its forecast. Decided by the card,
+    /// which sizes itself to match: `PopoutMetrics.showsForecastLine`.
+    var forecastLine = false
+
+    static let forecastExplanation = "Use so far in this window, kept up at the same rate until it resets. An estimate: it changes as the pace does."
 
     var body: some View {
         if compact { compactBody } else { fullBody }
     }
 
-    /// One line: name, bar, percentage. Used when several accounts multiply the meters.
+    /// One line: name, bar, percentage, and the forecast under it when it has one.
+    /// Used when several accounts multiply the meters.
     private var compactBody: some View {
+        VStack(alignment: .leading, spacing: 2) {
+            compactLine
+            if forecastLine {
+                // Read at the clock's time; if the card was sized for a forecast that
+                // has since gone quiet, the line stays, empty, until the next scan.
+                let forecast = gauge.forecast(at: .now)
+                Text(forecast?.text ?? "")
+                    .font(.system(size: 11, weight: .medium))
+                    .foregroundStyle(forecast?.isShort == true ? Palette.critical : Palette.secondaryText)
+                    .lineLimit(1)
+                    .padding(.leading, 2)
+                    .frame(height: 13)
+                    .help(Self.forecastExplanation)
+            }
+        }
+    }
+
+    private var compactLine: some View {
         HStack(spacing: 10) {
-            Text(gauge.label)
+            Text(amountsOnly ? gauge.detail : gauge.label)
                 .font(.system(size: 12, weight: .medium))
                 .foregroundStyle(Palette.secondaryText)
                 .lineLimit(1)
@@ -434,7 +625,7 @@ private struct MeterRow: View {
                     .foregroundStyle(Palette.primaryText)
                     .lineLimit(1)
                 Spacer(minLength: 6)
-                Text(gauge.resetsAt.map { "resets in \($0.resetCountdown)" } ?? gauge.detail)
+                Text(gauge.resetsAt.map(\.resetDescription) ?? gauge.detail)
                     .font(.system(size: 11.5, weight: .medium))
                     .foregroundStyle(Palette.secondaryText)
                     .lineLimit(1)
@@ -453,9 +644,77 @@ private struct MeterRow: View {
                         .padding(.vertical, 1.5)
                         .background(.white.opacity(0.08), in: Capsule())
                 }
+                if let spend = gauge.spend {
+                    Spacer(minLength: 6)
+                    Text(spend.paceText)
+                        .font(.system(size: 11.5, weight: .medium))
+                        .foregroundStyle(Palette.meter(gauge.pressure(at: .now)))
+                        .lineLimit(1)
+                        .help(PaceRow.explanation)
+                } else if let forecast = gauge.forecast(at: .now) {
+                    Spacer(minLength: 6)
+                    Text(forecast.text)
+                        .font(.system(size: 11.5, weight: .medium))
+                        .foregroundStyle(Palette.meter(gauge.pressure(at: .now)))
+                        .lineLimit(1)
+                        .help(Self.forecastExplanation)
+                }
             }
         }
         .animation(.spring(response: 0.55, dampingFraction: 0.88), value: gauge.percentage)
+    }
+}
+
+/// Where a monthly spend cap is heading, under its meter and on the same scale, so
+/// a month that will overrun the cap shows while little of it is spent.
+private struct PaceRow: View {
+    let spend: Spend
+
+    static let explanation = "This month's spend so far, kept up at the same rate until the month ends. The cap resets at 00:00 UTC on the 1st."
+
+    var body: some View {
+        let pace = spend.pace
+        HStack(spacing: 10) {
+            Text(spend.paceText)
+                .font(.system(size: 12, weight: .medium))
+                .foregroundStyle(pace?.capReachedAt == nil ? Palette.secondaryText : Palette.critical)
+                .lineLimit(1)
+                .padding(.leading, 2)
+            Spacer(minLength: 6)
+            MeterBar(percentage: min(pace?.percentage ?? 0, 100), height: 5)
+                .frame(width: 84)
+            Text(pace.map { "\(Int($0.percentage))%" } ?? "—")
+                .font(.system(size: 12, weight: .bold, design: .rounded))
+                .foregroundStyle(pace.map { Palette.meter($0.percentage) } ?? Palette.tertiaryText)
+                .contentTransition(.numericText())
+                .frame(width: 42, alignment: .trailing)
+        }
+        .frame(height: 22)
+        .help(Self.explanation)
+    }
+}
+
+extension Forecast {
+    /// Where the window is heading, as the card and the notice say it.
+    var text: String {
+        switch self {
+        case .lastsUntilReset: return "Lasts until reset"
+        case .limitReached: return "Limit reached"
+        // The reading is still fresh, but the moment it pointed to has passed.
+        case .runsOut(let at): return at.timeIntervalSinceNow > 0 ? "Runs out in \(at.resetCountdown)" : "About to run out"
+        }
+    }
+
+    /// The limit is reached before the reset, or already has been.
+    var isShort: Bool { self != .lastsUntilReset }
+}
+
+extension Spend {
+    /// Where the month is heading, as the card says it.
+    var paceText: String {
+        guard let pace else { return "Too early to project" }
+        guard let reached = pace.capReachedAt else { return "On track for \(formatted(pace.projected.rounded()))" }
+        return reached <= asOf ? "Cap reached" : "Hits the cap \(reached.formatted(.dateTime.month(.abbreviated).day()))"
     }
 }
 

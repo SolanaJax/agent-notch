@@ -20,6 +20,8 @@ public struct ClaudeTranscriptFolder: TranscriptFolder {
     var isSidechain = false
     var gitBranch: String?
     var latestQueueOperation: Date?
+    var lastPrompt: Date?
+    var lastReply: Date?
     var pendingTasks: [String: BackgroundWork] = [:]
     /// Tool calls issued with no result yet. Kept as a dictionary so a result
     /// simply removes its call, which is exact where matching on wording is not.
@@ -39,6 +41,9 @@ public struct ClaudeTranscriptFolder: TranscriptFolder {
         // changes directory changes every record after it, which would rename the
         // session after a subdirectory it happened to step into. The directory the
         // session started in is the one that names it and the one its process runs in.
+        // A fork is the exception: it opens on the compaction it was cut from, which
+        // may have been written in a subfolder. The scanner names a session by its
+        // process's folder where it knows the process.
         cwd = cwd ?? JSON.string(root["cwd"])
         if source == .unknown, let entrypoint = JSON.string(root["entrypoint"]) {
             source = Self.source(forEntrypoint: entrypoint)
@@ -63,6 +68,7 @@ public struct ClaudeTranscriptFolder: TranscriptFolder {
             if let message = JSON.dictionary(root["message"]) {
                 Self.trackBackgroundWork(in: message, pending: &pendingTasks)
                 for id in Self.toolResultIDs(in: message) { openCalls.removeValue(forKey: id) }
+                if let timestamp, Self.isTypedPrompt(root, message: message) { lastPrompt = max(lastPrompt ?? timestamp, timestamp) }
             }
             guard let timestamp, starts else { return }
             lastActive = timestamp
@@ -89,6 +95,8 @@ public struct ClaudeTranscriptFolder: TranscriptFolder {
             // a pair, and both halves must always be seen.
             if let timestamp {
                 for call in Self.toolUses(in: message, at: timestamp) { openCalls[call.id] = call }
+                // The harness writes errors and interruptions as `<synthetic>` replies.
+                if JSON.string(message["model"]) != "<synthetic>" { lastReply = max(lastReply ?? timestamp, timestamp) }
             }
             model = JSON.string(message["model"]) ?? model
             if let usage = JSON.dictionary(message["usage"]) {
@@ -128,6 +136,13 @@ public struct ClaudeTranscriptFolder: TranscriptFolder {
         }
     }
 
+    /// A prompt or reply from the head of a long file is among the first, not the
+    /// last; the newest may sit in the part that was skipped.
+    public mutating func skipped() {
+        lastPrompt = nil
+        lastReply = nil
+    }
+
     public func finalize(sessionID: String, now: Date) -> AgentSession? {
         var lastActive = lastActive
         var workflowState = latestWorkflowState
@@ -161,6 +176,9 @@ public struct ClaudeTranscriptFolder: TranscriptFolder {
         var session = AgentSession(id: "\(providerID):\(sessionID)", providerID: providerID, cwd: cwd, lastActive: lastActive, state: state, model: model, branch: Self.branch(gitBranch), gauges: gauges, completionSignal: completion, source: source)
         session.staleAfter = lastActive.addingTimeInterval(thresholds.quietTurn)
         session.backgroundWork = pendingTasks.values.sorted { $0.id < $1.id }
+        session.lastPrompt = lastPrompt
+        session.lastReply = lastReply
+        session.contextTokens = usedTokens.flatMap { $0 > 0 ? $0 : nil }
         // Only a scan window holds the whole file, so a call issued long before
         // the newest records may simply have had its result in the skipped
         // middle. Anything older than the horizon is that, not a blocked loop.
@@ -219,6 +237,13 @@ public struct ClaudeTranscriptFolder: TranscriptFolder {
         // A slash command's captured output is written back as a user record: it is
         // the command reporting, not the user typing.
         return userText(message).hasPrefix("<local-command-stdout>")
+    }
+
+    /// Text the person typed: not a tool result, which carries no text of its own,
+    /// not a record the harness wrote, and not a finished-work notice it delivers.
+    private static func isTypedPrompt(_ root: [String: Any], message: [String: Any]) -> Bool {
+        let text = userText(message)
+        return !text.isEmpty && !text.hasPrefix("<task-notification>") && !isSyntheticUserRecord(root)
     }
 
     /// Background work this session started and has not yet been told about.

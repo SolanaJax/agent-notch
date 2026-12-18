@@ -16,6 +16,8 @@ public struct CursorProvider: ProviderPlugin {
     /// whether Cursor is open at all, and nothing about which workspace a composer
     /// serves; the store says that.
     public let processNames: Set<String> = ["Cursor"]
+    /// The process is the editor itself: what runs in its terminal, a person started.
+    public let runsCommands = false
     public let quotaUnavailableText = "Cursor has reported no usage yet."
 
     private static let usageURL = URL(string: "https://cursor.com/api/usage-summary")!
@@ -220,20 +222,28 @@ public struct CursorProvider: ProviderPlugin {
     public static func gauges(from data: Data) -> [UsageGauge] {
         guard let body = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return [] }
         let reset = Date.parseAgentTimestamp(body["billingCycleEnd"])
+        // The cycle's own length, from its two ends: cycles follow the signup day,
+        // so their length varies with the month.
+        let length = Date.parseAgentTimestamp(body["billingCycleStart"]).flatMap { start in reset.map { $0.timeIntervalSince(start) } }
         let cycle = reset.map { "billing cycle · resets \($0.relativeAgentFutureDescription)" } ?? "billing cycle"
         let usage = JSON.dictionary(body["individualUsage"]) ?? [:]
         let plan = JSON.dictionary(usage["plan"]) ?? [:]
         var gauges: [UsageGauge] = []
         if let total = JSON.number(plan["totalPercentUsed"]) {
-            gauges.append(UsageGauge(id: "quota", label: "Included usage", percentage: total, detail: cycle, resetsAt: reset))
+            gauges.append(UsageGauge(id: "quota", label: "Included usage", percentage: total, detail: cycle, resetsAt: reset, windowLength: length))
         }
         if let api = JSON.number(plan["apiPercentUsed"]), api > 0 {
-            gauges.append(UsageGauge(id: "quota-api", label: "API usage", percentage: api, detail: cycle, resetsAt: reset))
+            gauges.append(UsageGauge(id: "quota-api", label: "API usage", percentage: api, detail: cycle, resetsAt: reset, windowLength: length))
         }
         if let onDemand = JSON.dictionary(usage["onDemand"]), JSON.bool(onDemand["enabled"]),
            let limit = JSON.number(onDemand["limit"]), limit > 0, let used = JSON.number(onDemand["used"]) {
-            gauges.append(UsageGauge(id: "quota-on-demand", label: "On-demand spend", percentage: used / limit * 100, detail: "\(Int(used)) of \(Int(limit)) · \(cycle)", resetsAt: reset))
+            gauges.append(UsageGauge(id: "quota-on-demand", label: "On-demand spend", percentage: used / limit * 100, detail: "\(Self.whole(used)) of \(Self.whole(limit)) · \(cycle)", resetsAt: reset, windowLength: length))
         }
         return gauges
+    }
+
+    /// The whole part, as `Int(...)` wrote it, without trapping on a number too big for Int.
+    static func whole(_ amount: Double) -> String {
+        String(format: "%.0f", amount.rounded(.towardZero))
     }
 }

@@ -1,0 +1,58 @@
+{
+  "components": [
+    {
+      "id": "01JMXBRMFE6N2NNT7DG6XZQ6PW",
+      "name": "Chat Completions",
+      "status": "operational",
+      "created_at": "2025-02-25T01:32:55Z",
+      "updated_at": "2026-12-10T17:49:03Z",
+      "position": 0,
+      "page_id": "01JMDK9XYNY6RXSED6SDWW50WY"
+    },
+    {
+      "id": "01JSM5RTJWHRWDTS6Q604VEW3B",
+      "name": "Login",
+      "status": "major_outage",
+      "created_at": "2025-04-24T15:13:29Z",
+      "updated_at": "2026-12-10T17:49:04Z",
+      "position": 12,
+      "page_id": "01JMDK9XYNY6RXSED6SDWW50WY"
+    },
+    {
+      "id": "01JMXBNJXG1S2D9V65P1ZZTD94",
+      "name": "Login",
+      "status": "major_outage",
+      "created_at": "2025-02-25T01:31:15Z",
+      "updated_at": "2026-12-10T17:49:04Z",
+      "position": 15,
+      "page_id": "01JMDK9XYNY6RXSED6SDWW50WY"
+    },
+    {
+      "id": "01JVCV8YSWZFRSM1G5CVP253SK",
+      "name": "Codex on Web",
+      "status": "operational",
+      "created_at": "2025-05-16T15:26:46Z",
+      "updated_at": "2026-12-10T17:49:04Z",
+      "position": 29,
+      "page_id": "01JMDK9XYNY6RXSED6SDWW50WY"
+    },
+    {
+      "id": "01KMKFAMWKNQ84Z1766MV08ZDE",
+      "name": "CLI",
+      "status": "major_outage",
+      "created_at": "2026-03-25T21:45:05Z",
+      "updated_at": "2026-12-10T17:49:04Z",
+      "position": 31,
+      "page_id": "01JMDK9XYNY6RXSED6SDWW50WY"
+    },
+    {
+      "id": "01KMP3KP5M8X0EBTVW6KN327EE",
+      "name": "VS Code extension",
+      "status": "under_maintenance",
+      "created_at": "2026-03-26T22:18:01Z",
+      "updated_at": "2026-12-10T17:49:04Z",
+      "position": 32,
+      "page_id": "01JMDK9XYNY6RXSED6SDWW50WY"
+    }
+  ]
+}

@@ -90,7 +90,7 @@ struct MenuBarItemView: View {
     /// are two, in the same order as the ring's halves.
     static func label(for providerID: String, in snapshot: DashboardSnapshot) -> String {
         let segments = snapshot.headlineSegments(for: providerID)
-        if segments.count == 2 { return "\(Int(segments[0] ?? 0))/\(Int(segments[1] ?? 0))" }
+        if segments.count == 2 { return "\(Int(segments[0].percentage))/\(Int(segments[1].percentage))" }
         return snapshot.headlineGauge(for: providerID).map { "\(Int($0.percentage))%" } ?? "—"
     }
 
@@ -114,6 +114,7 @@ struct MenuBarItemView: View {
                 name: plugin.displayName,
                 segments: segments,
                 percentage: gauge?.percentage,
+                pressure: gauge?.pressure(at: .now),
                 isWorking: session?.state == .working,
                 isWaiting: session?.state == .waiting,
                 size: Self.ringSize,
@@ -134,12 +135,12 @@ struct MenuBarItemView: View {
     }
 
     /// Two logins read as two coloured numbers, like the notch; one login as its percentage.
-    private func text(segments: [Double?], gauge: UsageGauge?) -> Text {
+    private func text(segments: [UsageGauge], gauge: UsageGauge?) -> Text {
         if segments.count == 2 {
-            let a = segments[0] ?? 0, b = segments[1] ?? 0
-            return Text("\(Int(a))").foregroundStyle(Palette.meter(a))
+            let a = segments[0], b = segments[1]
+            return Text("\(Int(a.percentage))").foregroundStyle(Palette.meter(a.pressure(at: .now)))
                 + Text("/").foregroundStyle(label.opacity(0.45))
-                + Text("\(Int(b))").foregroundStyle(Palette.meter(b))
+                + Text("\(Int(b.percentage))").foregroundStyle(Palette.meter(b.pressure(at: .now)))
         }
         return Text(gauge.map { "\(Int($0.percentage))%" } ?? "—").foregroundStyle(label)
     }
@@ -153,25 +154,25 @@ struct MenuBarItemView: View {
 private struct MenuBarRing: View {
     let glyph: String
     let name: String
-    var segments: [Double?] = []
+    var segments: [UsageGauge] = []
     let percentage: Double?
+    var pressure: Double?
     let isWorking: Bool
     let isWaiting: Bool
     let size: CGFloat
     let label: Color
 
-    @State private var spin = false
-
     private var lineWidth: CGFloat { max(size * 0.11, 1.8) }
     private var value: Double { percentage ?? 0 }
-    private var tint: Color { percentage == nil ? label.opacity(0.35) : Palette.meter(value) }
+    private var tint: Color { percentage == nil ? label.opacity(0.35) : Palette.meter(pressure ?? value) }
     private var track: Color { label.opacity(0.18) }
 
     /// One half of a split ring. Both halves fill downward from twelve o'clock, the
     /// leading one anticlockwise, so they mirror around the divide.
     @ViewBuilder
-    private func half(_ percent: Double, leading: Bool) -> some View {
+    private func half(_ gauge: UsageGauge, leading: Bool) -> some View {
         let gap = 0.045
+        let percent = gauge.percentage
         let fraction = max(0, min(percent, 100)) / 100 * (0.5 - gap * 2)
         ZStack {
             Circle()
@@ -179,7 +180,7 @@ private struct MenuBarRing: View {
                 .stroke(track, style: StrokeStyle(lineWidth: lineWidth, lineCap: .round))
             Circle()
                 .trim(from: leading ? 1 - gap - fraction : gap, to: leading ? 1 - gap : gap + fraction)
-                .stroke(Palette.meter(percent), style: StrokeStyle(lineWidth: lineWidth, lineCap: .round))
+                .stroke(Palette.meter(gauge.pressure(at: .now)), style: StrokeStyle(lineWidth: lineWidth, lineCap: .round))
                 .animation(.spring(response: 0.6, dampingFraction: 0.85), value: percent)
         }
         .rotationEffect(.degrees(-90))
@@ -188,8 +189,8 @@ private struct MenuBarRing: View {
     var body: some View {
         ZStack {
             if segments.count == 2 {
-                half(segments[0] ?? 0, leading: true)
-                half(segments[1] ?? 0, leading: false)
+                half(segments[0], leading: true)
+                half(segments[1], leading: false)
             } else {
                 Circle()
                     .stroke(track, lineWidth: lineWidth)
@@ -200,14 +201,19 @@ private struct MenuBarRing: View {
                     .animation(.spring(response: 0.6, dampingFraction: 0.85), value: value)
             }
             if isWorking {
-                Circle()
-                    .trim(from: 0, to: 0.18)
-                    .stroke(
-                        AngularGradient(colors: [label.opacity(0), label], center: .center, startAngle: .degrees(0), endAngle: .degrees(65)),
-                        style: StrokeStyle(lineWidth: lineWidth, lineCap: .round)
-                    )
-                    .rotationEffect(.degrees(spin ? 360 : 0))
-                    .animation(.linear(duration: 1.1).repeatForever(autoreverses: false), value: spin)
+                // The stroke sits half outside the ring's frame, and the picture that
+                // is turned shows nothing past its own edge, so it is taken a line
+                // width larger all round.
+                Spinning {
+                    Circle()
+                        .trim(from: 0, to: 0.18)
+                        .stroke(
+                            AngularGradient(colors: [label.opacity(0), label], center: .center, startAngle: .degrees(0), endAngle: .degrees(65)),
+                            style: StrokeStyle(lineWidth: lineWidth, lineCap: .round)
+                        )
+                        .padding(lineWidth)
+                }
+                .padding(-lineWidth)
             }
             AgentBrandMark(glyph: glyph, name: name, size: size * 0.5, color: isWaiting ? Palette.warn : label)
             if isWaiting {
@@ -219,10 +225,5 @@ private struct MenuBarRing: View {
             }
         }
         .frame(width: size, height: size)
-        .onAppear { spin = isWorking }
-        .onChange(of: isWorking) { _, active in
-            spin = false
-            if active { DispatchQueue.main.async { spin = true } }
-        }
     }
 }

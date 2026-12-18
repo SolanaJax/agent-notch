@@ -8,7 +8,7 @@
 swift test                  # a small XCTest subset; needs Xcode
 ```
 
-The self-test compiles the core library and runs every check against `Tests/Fixtures`. It needs only the Command Line Tools. Run it before and after a change.
+The self-test compiles the core library and runs every check against `Tests/Fixtures`. It needs only the Command Line Tools. Run it before and after a change. It is a debug build on purpose: the checks that run the bridge helper need a debug helper, which reads the test socket. A release build of the self-test skips them and says so under the summary, since a release helper would reach the running app's real socket; a debug build without the helper counts that as a failure.
 
 ```sh
 swift run agentnotch-selftest --inspect
@@ -40,9 +40,10 @@ The core library must stay free of AppKit and SwiftUI. Anything that needs a win
 ## Rules that are not style
 
 - **Thresholds change only with evidence.** The numbers in `StateThresholds` came from real sessions where a sample exists, and from a stated judgement where it does not; `docs/architecture.md` says which is which. A change needs a new sample or a written reason there.
-- **Read-only.** The app never writes to a vendor's files or keychain items, and never refreshes a token.
+- **Profile only what has not been profiled.** `docs/architecture.md` has a Performance section with what was measured, what was fixed and what was ruled out. Read it before looking for CPU or battery savings, and add to it when you measure something new.
+- **Passive by default.** The app never writes to a vendor's keychain items and never refreshes a token. It writes to a vendor's files only through a named switch in Settings that is off by default, shows the exact change first, keeps a backup, and can undo it exactly; the same goes for running a vendor's CLI. Each such switch is listed in SECURITY.md with what it writes, where, and how to undo it, and with every switch off the app must behave as if the code were not there.
 - **No wording matches where an id exists.** Tool calls pair by `tool_use` id, subagents by `toolUseId` in the sidecar, background work by task id. Matching on message text is the fallback, and only where a message has a fixed opening sentence.
-- **Fixtures for every rule.** A new state rule comes with a fixture that exercises it and a check in the self-test.
+- **Fixtures for every rule.** A new state rule comes with a fixture that exercises it and a check in the self-test. A check that generates its own inputs uses a fixed seed (`SeededRandom`), so every run checks the same cases.
 
 ## Style
 

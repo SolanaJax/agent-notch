@@ -24,21 +24,114 @@ public struct UsageGauge: Identifiable, Sendable, Hashable, Codable {
     public let percentage: Double
     public let detail: String
     public let isEstimated: Bool
-    /// Which account this meter belongs to. Two logins are two subscriptions, so
-    /// their meters are shown side by side, never combined.
+    /// The name of the account this meter belongs to, for drawing. Two logins are two
+    /// subscriptions, so their meters are shown side by side, never combined.
     public let group: String?
+    /// Which account this meter belongs to: the login's own id, its home path. Names
+    /// are only for drawing, so two logins with one name stay two, and a rename keeps
+    /// its meters. Nil on meters stored before logins were told apart this way.
+    public let account: String?
     /// Kept as a date, not baked into `detail`, so the countdown re-renders as time
     /// passes instead of freezing at whatever it read when the file was parsed.
     public let resetsAt: Date?
+    /// Set when the meter is money against a monthly cap rather than a window.
+    public let spend: Spend?
+    /// How long the window runs, start to reset, as the vendor gave it. Nil when the
+    /// vendor did not say, and then nothing is forecast: a window is never assumed
+    /// to be five hours or a week.
+    public let windowLength: TimeInterval?
+    /// When the numbers were read. The pace is worked out from this moment, not
+    /// from when the meter is drawn.
+    public let readAt: Date?
 
-    public init(id: String, label: String, percentage: Double, detail: String, isEstimated: Bool = false, group: String? = nil, resetsAt: Date? = nil) {
+    /// The longest window taken as real. Every window a vendor sends today is at most
+    /// a month; a longer one is junk, and a forecast from it would be too.
+    static let longestWindow: TimeInterval = 366 * 86_400
+
+    public init(id: String, label: String, percentage: Double, detail: String, isEstimated: Bool = false, group: String? = nil, account: String? = nil, resetsAt: Date? = nil, spend: Spend? = nil, windowLength: TimeInterval? = nil, readAt: Date? = nil) {
         self.id = id
         self.label = label
-        self.percentage = min(max(percentage, 0), 100)
+        self.percentage = percentage.isFinite ? min(max(percentage, 0), 100) : 0
         self.detail = detail
         self.isEstimated = isEstimated
         self.group = group
+        self.account = account
         self.resetsAt = resetsAt
+        self.spend = spend
+        self.windowLength = windowLength.flatMap { $0.isFinite && $0 > 0 && $0 <= Self.longestWindow ? $0 : nil }
+        self.readAt = readAt
+    }
+
+    /// What tells one login's meters from another's: its id where known, else its name.
+    public var groupKey: String? { account ?? group }
+
+    /// What the ring and its number are coloured by: where the meter is heading. For
+    /// a spend cap that is the month's end, for a window its reset, each at the rate
+    /// so far, so a limit that will run out shows as one while little of it is used.
+    /// The reading itself wherever there is no pace to go by.
+    public func pressure(at now: Date) -> Double {
+        if let spend { return spend.pace?.percentage ?? percentage }
+        return freshWindow(at: now).flatMap(pace(in:))?.percentage ?? percentage
+    }
+
+    /// A spend cap read in an earlier month has reset since, on the 1st at 00:00 UTC,
+    /// so until new numbers come the month is shown from zero.
+    public func rolledOver(at now: Date) -> UsageGauge {
+        guard let spend, let start = Spend.calendar.dateInterval(of: .month, for: now)?.start, spend.asOf < start else { return self }
+        let reset = Spend(used: 0, limit: spend.limit, currency: spend.currency, asOf: start)
+        return UsageGauge(id: id, label: label, percentage: 0, detail: reset.amounts, isEstimated: isEstimated, group: group, account: account, resetsAt: resetsAt, spend: reset, windowLength: windowLength, readAt: readAt)
+    }
+
+    /// The same meter stamped with when it was read, unless it already says.
+    public func read(at date: Date) -> UsageGauge {
+        guard readAt == nil else { return self }
+        return UsageGauge(id: id, label: label, percentage: percentage, detail: detail, isEstimated: isEstimated, group: group, account: account, resetsAt: resetsAt, spend: spend, windowLength: windowLength, readAt: date)
+    }
+
+    // MARK: Forecast
+
+    /// A forecast needs a tenth of the window gone. Claude's five-hour window opens
+    /// on the first message, so its first minutes are nearly always its busiest, and
+    /// the average since the start overstates the rate until a fair part has passed.
+    /// A tenth is 30 minutes of five hours, 17 hours of a week and 3 days of 30. A
+    /// judgement, not a measurement. It also covers a window that has just reset.
+    static let forecastMinimumShare = 0.1
+    /// A reading older than a tenth of its window, or half an hour if that is longer,
+    /// is too old to forecast from: use can have changed since. The half hour keeps
+    /// a five-hour window's forecast through a few missed five-minute refreshes.
+    static let forecastFreshShare = 0.1
+    static let forecastFreshFloor: TimeInterval = 1_800
+
+    /// Where the window is heading at its rate so far, or nil when there is nothing
+    /// honest to say. A spend cap has its own pace, `Spend.pace`.
+    public func forecast(at now: Date) -> Forecast? {
+        guard let window = freshWindow(at: now) else { return nil }
+        // A used-up window has nothing left to forecast, however early it is.
+        if percentage >= 100 { return .limitReached }
+        guard let pace = pace(in: window) else { return nil }
+        return pace.capReachedAt.map(Forecast.runsOut(at:)) ?? .lastsUntilReset
+    }
+
+    /// The window this reading belongs to, while the reading can still speak for it.
+    private func freshWindow(at now: Date) -> DateInterval? {
+        // Unknown length: where the window started cannot be worked out.
+        guard spend == nil, let windowLength, let resetsAt, let readAt else { return nil }
+        // A reset in the past means the window has started over since the reading,
+        // and the reading is about the one before.
+        guard resetsAt > now else { return nil }
+        // Too old, or stamped well into the future, which only a junk clock gives. A
+        // few minutes ahead is allowed: a usage round and a scan each take their own
+        // time, and the card is drawn at the scan's.
+        let age = now.timeIntervalSince(readAt)
+        guard age >= -300, age <= max(windowLength * Self.forecastFreshShare, Self.forecastFreshFloor) else { return nil }
+        return DateInterval(start: resetsAt.addingTimeInterval(-windowLength), duration: windowLength)
+    }
+
+    /// The window's pace as of the reading, on a scale of 100. Nil too early in the
+    /// window, and for a reading taken outside it, before it opened or after it reset.
+    private func pace(in window: DateInterval) -> Pace? {
+        guard let readAt else { return nil }
+        return Pace.project(used: percentage, limit: 100, window: window, asOf: readAt, minimumElapsed: window.duration * Self.forecastMinimumShare)
     }
 
     /// Identity without the account suffix, so the same window can be recognised
@@ -47,9 +140,107 @@ public struct UsageGauge: Identifiable, Sendable, Hashable, Codable {
     /// The rolling short window ("current session" / five-hour).
     public var isSessionWindow: Bool { baseID == "quota" }
 
-    public func grouped(as group: String) -> UsageGauge {
-        UsageGauge(id: "\(id)@\(group)", label: label, percentage: percentage, detail: detail, isEstimated: isEstimated, group: group, resetsAt: resetsAt)
+    /// Files the meter under a login. The id carries the login's own id when given,
+    /// so two logins with one name never share a meter id.
+    public func grouped(as group: String, account: String? = nil) -> UsageGauge {
+        UsageGauge(id: "\(id)@\(account ?? group)", label: label, percentage: percentage, detail: detail, isEstimated: isEstimated, group: group, account: account, resetsAt: resetsAt, spend: spend, windowLength: windowLength, readAt: readAt)
     }
+
+    /// The same meter under the login's current name, for drawing after a rename.
+    public func named(_ group: String) -> UsageGauge {
+        UsageGauge(id: id, label: label, percentage: percentage, detail: detail, isEstimated: isEstimated, group: group, account: account, resetsAt: resetsAt, spend: spend, windowLength: windowLength, readAt: readAt)
+    }
+}
+
+/// Where a quota window is heading, as the card says it.
+public enum Forecast: Sendable, Hashable {
+    /// At the rate so far, what is left lasts until the window resets.
+    case lastsUntilReset
+    /// At the rate so far, the limit is reached at this moment, before the reset.
+    case runsOut(at: Date)
+    /// The reading is already at the limit.
+    case limitReached
+}
+
+/// Where a metered allowance is heading if use goes on at its average rate since
+/// its window opened. The one implementation behind a monthly spend cap's pace and
+/// a quota window's forecast.
+public struct Pace: Sendable, Hashable {
+    /// Use at the window's end, in the limit's units.
+    public let projected: Double
+    /// That use as a share of the limit; above 100 when it runs out first.
+    public let percentage: Double
+    /// When the limit is reached at this rate, if within the window; the reading time
+    /// itself once it has been.
+    public let capReachedAt: Date?
+
+    /// Nil when less than `minimumElapsed` of the window had passed at the reading,
+    /// when the reading falls outside the window, and for a junk reading.
+    public static func project(used: Double, limit: Double, window: DateInterval, asOf: Date, minimumElapsed: TimeInterval) -> Pace? {
+        guard limit > 0 else { return nil }
+        let elapsed = asOf.timeIntervalSince(window.start)
+        guard elapsed > 0, elapsed >= minimumElapsed, elapsed <= window.duration else { return nil }
+        let rate = used / elapsed
+        let projected = rate * window.duration
+        let capReachedAt = used >= limit
+            ? asOf
+            : projected > limit ? asOf.addingTimeInterval((limit - used) / rate) : nil
+        // Capped so a junk reading cannot reach the Int the card formats it with.
+        let percentage = projected / limit * 100
+        guard percentage.isFinite else { return nil }
+        return Pace(projected: projected, percentage: min(percentage, 999_999), capReachedAt: capReachedAt)
+    }
+}
+
+/// The spend cap's pace is the shared one; the name is kept for its callers.
+public typealias SpendPace = Pace
+
+/// Money spent against a monthly cap, for a plan billed by use instead of metered in
+/// windows. Amounts are in the currency's units.
+public struct Spend: Sendable, Hashable, Codable {
+    public let used: Double
+    public let limit: Double
+    public let currency: String
+    /// When the amounts were read; the month is projected from here.
+    public let asOf: Date
+
+    public init(used: Double, limit: Double, currency: String, asOf: Date) {
+        self.used = used
+        self.limit = limit
+        self.currency = currency
+        self.asOf = asOf
+    }
+
+    /// Where the month ends if spending goes on at its rate so far. The cap resets at
+    /// 00:00 UTC on the 1st, so the month is a UTC month. Nil through its first day,
+    /// when a few hours of use would project wildly.
+    public var pace: SpendPace? {
+        guard let month = Self.calendar.dateInterval(of: .month, for: asOf) else { return nil }
+        return Pace.project(used: used, limit: limit, window: month, asOf: asOf, minimumElapsed: 86_400)
+    }
+
+    /// In the Mac's own currency format, with cents only where there are some.
+    public func formatted(_ amount: Double) -> String {
+        amount.formatted(.currency(code: currency).precision(.fractionLength(amount == amount.rounded() ? 0 : 2)))
+    }
+
+    /// "772,47 US$ of 5.000 US$", in the Mac's format.
+    public var amounts: String { "\(formatted(used)) of \(formatted(limit))" }
+
+    /// The cap's month, `2026-10`.
+    public var month: String { Self.month(of: asOf) }
+
+    /// The UTC month a moment falls in, `2026-10`, which sorts as text.
+    public static func month(of date: Date) -> String {
+        let parts = calendar.dateComponents([.year, .month], from: date)
+        return String(format: "%04d-%02d", parts.year ?? 0, parts.month ?? 0)
+    }
+
+    static let calendar: Calendar = {
+        var utc = Calendar(identifier: .gregorian)
+        utc.timeZone = TimeZone(identifier: "UTC")!
+        return utc
+    }()
 }
 
 /// A window of an editor or terminal, as the Accessibility API reports it.
@@ -115,14 +306,31 @@ public struct PendingCall: Sendable, Hashable {
 public struct AgentSession: Identifiable, Sendable, Hashable {
     public let id: String
     public let providerID: String
-    public let cwd: String
+    public var cwd: String
     public var lastActive: Date
     public var state: SessionState
-    public let model: String?
+    /// A `var` so the status line, which knows a model switch before the next reply
+    /// is written, can correct it.
+    public var model: String?
     public let branch: String?
     public var gauges: [UsageGauge]
-    /// True only when the local transcript contains an explicit successful end signal.
+    /// True only when the local transcript contains an explicit end signal.
     public var completionSignal: Bool
+    /// The explicit end said the run failed, such as a Codex turn that completed
+    /// with an error. Only the fact is kept, never the error text, which can hold
+    /// the prompt or file paths.
+    public var runFailed = false
+    /// Why the run failed, in plain words, when Claude Code's lifecycle events said:
+    /// "hit a usage limit", "needs signing in again". Never the error's own text.
+    public var failureReason: String?
+    /// The session's name, from Claude Code's status line when that is installed.
+    public var title: String?
+    /// A Claude background session from `claude agents`, which has its own row
+    /// whether or not a process is behind it.
+    public var isBackground = false
+    /// Tokens in the context at the newest usage record, so a real window size from
+    /// the status line can replace the table's estimate.
+    public var contextTokens: Double?
     public var source: SessionSource
     public var window: HostWindow?
     /// Which account (login) owns this session, when it can be attributed.
@@ -142,6 +350,17 @@ public struct AgentSession: Identifiable, Sendable, Hashable {
     public var pendingCalls: [PendingCall] = []
     /// The agent process the process table matched to this session, if any.
     public var processIdentifier: Int32?
+    /// The newest prompt the person typed, and the newest record the model wrote,
+    /// within the part of the transcript that was read.
+    public var lastPrompt: Date?
+    public var lastReply: Date?
+    /// What the harness itself says the session is waiting on a person for, such as
+    /// "permission prompt". It overrules what the transcript implies: a prompt opening
+    /// writes no transcript record at all.
+    public var attention: String?
+    /// No agent process runs in the session's folder, and the table could place every
+    /// process it lists, so the chat is closed rather than merely quiet.
+    public var isClosed = false
 
     public init(
         id: String,

@@ -35,7 +35,7 @@ Nothing is shared between logins. That is the feature, and also the one cost: pe
 
 ## Creating a second login
 
-From the app: **Settings → Providers → Claude → New login…**. Give it a name, and it creates `~/.claude-<name>`, shows the steps below, watches the directory, and reports when the login lands. It cannot sign in for you: signing in is a browser flow the CLI runs and writes itself, and this app is read-only by design.
+From the app: **Settings → Providers → Claude → New login…**. Give it a name, and it creates `~/.claude-<name>`, shows the steps below, watches the directory, and reports when the login lands. It cannot sign in for you: signing in is a browser flow the CLI runs and writes itself, and this app never writes a token where Claude Code reads one.
 
 By hand, the whole thing is two lines:
 
@@ -161,7 +161,7 @@ Under **Settings → Providers → Claude → Logins**, each discovered home has
 
 Transcripts record no account, so attribution walks four steps in order and stops at the first that answers:
 
-1. **The harness's own session file.** Claude Code records the process id running each transcript, which ties a session to an exact process, and that process to its login. The pid is trusted only while the process's start time agrees with the file, so a pid the system has handed on is not mistaken for the session. This also tells two sessions in the same folder apart.
+1. **The harness's own session file.** Claude Code records the process id running each transcript, which ties a session to an exact process, and that process to its login. The pid is trusted only while the process's start time agrees with the file, so a pid the system has handed on is not mistaken for the session; a file that gives no start time has nothing to compare and is trusted as it is. This also tells two sessions in the same folder apart.
 2. **The running process's environment.** A `claude` process started under `CLAUDE_CONFIG_DIR` carries the variable, read through `sysctl`, which needs no permission for your own processes. Exact, live, terminal or editor.
 3. **A running process with the variable unset**, which means the default home. This outranks the next step, because several logins can list the same folder.
 4. **The login's project list.** `.claude.json` records every folder the login has been used in. This is what covers sessions whose process has already exited.
@@ -190,8 +190,8 @@ One account per home, `~/.codex` by default, `CODEX_HOME` to move it. Agent Notc
 
 **The editor panel and the terminal disagree.** The extension reads the variable at session start. Reload the VS Code window after changing the profile setting.
 
-**Quota looks wrong for one login.** Each login's usage is fetched with that login's own token. Right-click the notch → **Refresh usage now**. If a login shows nothing at all, see [signing.md](signing.md) for the keychain path.
+**Quota looks wrong for one login.** With **Ask Anthropic for Claude usage** on in **Settings → Extras**, each login's usage is fetched with that login's own token. Right-click the notch → **Refresh usage now**. If a login shows nothing at all, see [signing.md](signing.md) for the keychain path. With it off, a login's limits come from its status line, also in **Settings → Extras**, and show once a session of that login has had a reply.
 
 ## Tokens
 
-Each login's token is a separate keychain item, named for a hash of the directory path. The app reads it once per token lifetime and keeps its own copy in an item it owns, so the read costs at most one dialog per login, usually none. Tokens are read only, never refreshed and never written back. Details in [signing.md](signing.md).
+The app reads no Claude token unless **Ask Anthropic for Claude usage** is on in **Settings → Extras**. Each login's token is a separate keychain item, named for a hash of the directory path. With the switch on, the app reads it once per token lifetime and keeps its own copy in an item it owns (a token kept in a `.credentials.json` file is read from there and not copied), so the read costs at most one dialog per login, usually none. Tokens are read only, never refreshed and never written back. Details in [signing.md](signing.md).

@@ -131,7 +131,7 @@ private struct NotchMetric: View {
     let plugin: any ProviderPlugin
     let session: AgentSession?
     let gauge: UsageGauge?
-    var segments: [Double?] = []
+    var segments: [UsageGauge] = []
     let isSelected: Bool
     let onSelect: () -> Void
 
@@ -146,6 +146,7 @@ private struct NotchMetric: View {
                 name: plugin.displayName,
                 segments: segments,
                 percentage: gauge?.percentage,
+                pressure: gauge?.pressure(at: .now),
                 isWorking: session?.state == .working,
                 isWaiting: session?.state == .waiting,
                 size: NotchMetrics.ring
@@ -153,9 +154,9 @@ private struct NotchMetric: View {
             if segments.count == 2 {
                 // One text, coloured per half, so "100/100" scales down as a unit
                 // instead of truncating one side at a narrow Dock width.
-                (Text("\(Int(segments[0] ?? 0))").foregroundStyle(Palette.meter(segments[0] ?? 0))
+                (Text("\(Int(segments[0].percentage))").foregroundStyle(Palette.meter(segments[0].pressure(at: .now)))
                     + Text("/").foregroundStyle(Palette.tertiaryText)
-                    + Text("\(Int(segments[1] ?? 0))").foregroundStyle(Palette.meter(segments[1] ?? 0)))
+                    + Text("\(Int(segments[1].percentage))").foregroundStyle(Palette.meter(segments[1].pressure(at: .now))))
                     .font(.system(size: 11, weight: .bold, design: .rounded))
                     .monospacedDigit()
                     .lineLimit(1)
@@ -166,7 +167,7 @@ private struct NotchMetric: View {
             } else {
                 Text(gauge.map { "\(Int($0.percentage))%" } ?? "—")
                     .font(.system(size: 12, weight: .bold, design: .rounded))
-                    .foregroundStyle(gauge.map { Palette.meter($0.percentage) } ?? Palette.tertiaryText)
+                    .foregroundStyle(gauge.map { Palette.meter($0.pressure(at: .now)) } ?? Palette.tertiaryText)
                     .contentTransition(.numericText())
             }
         }

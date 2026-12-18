@@ -13,12 +13,15 @@ public enum JSON {
     public static func dictionary(_ value: Any?) -> [String: Any]? { value as? [String: Any] }
     public static func string(_ value: Any?) -> String? { value as? String }
 
+    /// Finite numbers only: a vendor string such as "nan" or "inf" parses as a
+    /// Double, and the formatters that turn numbers into Int trap on it.
     public static func number(_ value: Any?) -> Double? {
-        if let value = value as? Double { return value }
-        if let value = value as? Int { return Double(value) }
-        if let value = value as? NSNumber { return value.doubleValue }
-        if let value = value as? String { return Double(value) }
-        return nil
+        let number: Double? = if let value = value as? Double { value }
+            else if let value = value as? Int { Double(value) }
+            else if let value = value as? NSNumber { value.doubleValue }
+            else if let value = value as? String { Double(value) }
+            else { nil }
+        return number.flatMap { $0.isFinite ? $0 : nil }
     }
 
     public static func bool(_ value: Any?) -> Bool {
@@ -31,6 +34,8 @@ public enum JSON {
     public static func formatTokens(_ value: Double) -> String {
         if value >= 1_000_000 { return String(format: "%.1fM", value / 1_000_000) }
         if value >= 1_000 { return String(format: "%.0fk", value / 1_000) }
-        return String(Int(value))
+        guard value.isFinite else { return "?" }
+        // Negative only from a malformed record; shown as 0 rather than trapping.
+        return String(Int(max(value, 0)))
     }
 }

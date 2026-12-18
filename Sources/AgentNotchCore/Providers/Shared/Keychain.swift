@@ -18,10 +18,13 @@ public enum Keychain {
     /// The item's data, trying the current user's account attribute first. Some
     /// installs store the item without an account attribute, so a genuine miss is
     /// worth one more look. Only a miss: retrying after a refused read put a second
-    /// prompt on screen for the very same token.
-    public static func value(service: String, interactive: Bool) -> Result<Data, CredentialFailure> {
+    /// prompt on screen for the very same token. `wanted` is asked before that second
+    /// look, which can raise a dialog of its own: the first may have waited on one,
+    /// and what the read was for may have been turned off in that time.
+    public static func value(service: String, interactive: Bool, while wanted: () -> Bool = { true }) -> Result<Data, CredentialFailure> {
         let first = read(query(service: service), interactive: interactive)
-        guard case .failure(.notSignedIn) = first else { return first }
+        guard case .failure(.notSignedIn) = first, wanted() else { return first }
+
         return read(query(service: service, account: nil), interactive: interactive)
     }
 
@@ -70,7 +73,25 @@ public enum Keychain {
     /// this says the item has actually changed. Nil when there is no such item, or
     /// the keychain would not say.
     public static func modificationDate(service: String) -> Date? {
+        guard case .modified(let date) = itemStamp(service: service) else { return nil }
+        return date
+    }
+
+    /// What the keychain says about an item without reading its data.
+    public enum ItemStamp: Sendable, Equatable {
+        case modified(Date)
+        /// No such item: the login signed out, or never signed in here.
+        case missing
+        /// The keychain would not say, as when it is locked.
+        case unknown
+    }
+
+    /// The same question as `modificationDate`, keeping apart an item that is gone
+    /// from one the keychain would not answer for. A copy of a token whose source
+    /// item is gone must not pass for current, while a locked keychain says nothing.
+    public static func itemStamp(service: String) -> ItemStamp {
         withoutInteraction {
+            var allMissing = true
             for account in [NSUserName(), nil] {
                 var query = markedSilent([
                     kSecClass as String: kSecClassGenericPassword,
@@ -80,11 +101,14 @@ public enum Keychain {
                 ])
                 if let account { query[kSecAttrAccount as String] = account }
                 var item: CFTypeRef?
-                guard SecItemCopyMatching(query as CFDictionary, &item) == errSecSuccess,
-                      let attributes = item as? [String: Any] else { continue }
-                return attributes[kSecAttrModificationDate as String] as? Date
+                let status = SecItemCopyMatching(query as CFDictionary, &item)
+                if status == errSecSuccess, let attributes = item as? [String: Any] {
+                    guard let date = attributes[kSecAttrModificationDate as String] as? Date else { return .unknown }
+                    return .modified(date)
+                }
+                if status != errSecItemNotFound { allMissing = false }
             }
-            return nil
+            return allMissing ? .missing : .unknown
         }
     }
 
@@ -116,23 +140,79 @@ public enum Keychain {
     /// dialog the copy exists to avoid. If the keychain refuses, nothing is written.
     public static func replaceOwnItem(service: String, label: String, data: Data, comment: String? = nil) {
         withoutInteraction {
-            let identity = markedSilent([
-                kSecClass as String: kSecClassGenericPassword,
-                kSecAttrService as String: service,
-                kSecAttrAccount as String: NSUserName()
-            ])
-            SecItemDelete(identity as CFDictionary)
+            let identity = markedSilent(ownItemIdentity(service: service))
+            guard isDeleted(SecItemDelete(identity as CFDictionary), service: service) else { return }
             var insert = identity
             insert[kSecValueData as String] = data
             insert[kSecAttrAccessible as String] = kSecAttrAccessibleAfterFirstUnlock
             insert[kSecAttrLabel as String] = label
             if let comment { insert[kSecAttrComment as String] = comment }
-            SecItemAdd(insert as CFDictionary, nil)
+            let status = SecItemAdd(insert as CFDictionary, nil)
+            if status != errSecSuccess {
+                Log.sessions.error("could not store the token copy \(service, privacy: .public): \(status, privacy: .public)")
+            }
         }
     }
 
-    public static func deleteOwnItem(service: String) {
-        SecItemDelete(query(service: service) as CFDictionary)
+    /// Removes an item this app owns. True when it is gone, or was never there.
+    @discardableResult
+    public static func deleteOwnItem(service: String) -> Bool {
+        withoutInteraction {
+            isDeleted(SecItemDelete(markedSilent(ownItemIdentity(service: service)) as CFDictionary), service: service)
+        }
+    }
+
+    /// The services of this app's items stored under `label` whose name starts with
+    /// `prefix`. Only names are asked for, never the data, so no dialog can come up.
+    /// Nil when the keychain would not say.
+    public static func ownItemServices(label: String, prefix: String) -> [String]? {
+        let query: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrLabel as String: label,
+            kSecAttrAccount as String: NSUserName(),
+            kSecMatchLimit as String: kSecMatchLimitAll,
+            kSecReturnAttributes as String: true
+        ]
+
+        var found: CFTypeRef?
+        let status = withoutInteraction { SecItemCopyMatching(markedSilent(query) as CFDictionary, &found) }
+        if status == errSecItemNotFound { return [] }
+        guard status == errSecSuccess, let items = found as? [[String: Any]] else {
+            Log.sessions.error("could not list the token copies: \(status, privacy: .public)")
+            return nil
+        }
+
+        return items
+            .compactMap { $0[kSecAttrService as String] as? String }
+            .filter { $0.hasPrefix(prefix) }
+    }
+
+    /// Removes every item of this app's stored under `label` whose name starts with
+    /// `prefix`. True when none is left; false when the keychain would not list them
+    /// or one could not be removed.
+    @discardableResult
+    public static func deleteOwnItems(label: String, servicePrefix: String) -> Bool {
+        guard let services = ownItemServices(label: label, prefix: servicePrefix) else { return false }
+        let removed = services.map { deleteOwnItem(service: $0) }
+
+        return !removed.contains(false)
+    }
+
+    /// The keys that name one of this app's items and nothing else. A delete given
+    /// the read keys as well, a result type and a match limit, is refused outright,
+    /// which is how the copy of a rejected token used to stay in the keychain.
+    public static func ownItemIdentity(service: String) -> [String: Any] {
+        [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: service,
+            kSecAttrAccount as String: NSUserName()
+        ]
+    }
+
+    private static func isDeleted(_ status: OSStatus, service: String) -> Bool {
+        guard status != errSecSuccess, status != errSecItemNotFound else { return true }
+        Log.sessions.error("could not remove the token copy \(service, privacy: .public): \(status, privacy: .public)")
+        return false
     }
 
     /// One read through `/usr/bin/security`, the same path a CLI writes and reads its

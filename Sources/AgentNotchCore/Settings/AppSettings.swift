@@ -1,3 +1,4 @@
+import AgentNotchBridgeKit
 import Foundation
 
 /// Every choice a user can make without changing source. Stored as JSON at
@@ -11,6 +12,10 @@ public struct AppSettings: Codable, Sendable, Equatable {
     public var apps = AppsSettings()
     public var models = ModelSettings()
     public var advanced = StateThresholds()
+    /// Sources that change a vendor's files or run a vendor's CLI. All off.
+    public var integrations = IntegrationSettings()
+    /// Keeping the Mac awake and outage badges. All off.
+    public var extras = ExtrasSettings()
     /// Set once the first-launch callout that points at the notch has been dismissed.
     public var welcomeShown = false
 
@@ -34,7 +39,13 @@ public struct AppSettings: Codable, Sendable, Equatable {
         providers[plugin.id]?.enabled ?? plugin.isAvailable(home: home)
     }
 
-    enum CodingKeys: String, CodingKey { case providers, notch, notices, apps, models, advanced, welcomeShown }
+    /// Providers whose usage is not asked for with the tool's own sign-in: Claude,
+    /// until `integrations.claudeUsageRequest` is turned on.
+    public var usageRequestsOff: Set<String> {
+        integrations.claudeUsageRequest ? [] : ["claude"]
+    }
+
+    enum CodingKeys: String, CodingKey { case providers, notch, notices, apps, models, advanced, integrations, extras, welcomeShown }
 
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
@@ -44,6 +55,8 @@ public struct AppSettings: Codable, Sendable, Equatable {
         apps = try c.decodeIfPresent(AppsSettings.self, forKey: .apps) ?? AppsSettings()
         models = try c.decodeIfPresent(ModelSettings.self, forKey: .models) ?? ModelSettings()
         advanced = try c.decodeIfPresent(StateThresholds.self, forKey: .advanced) ?? StateThresholds()
+        integrations = (try? c.decodeIfPresent(IntegrationSettings.self, forKey: .integrations)) ?? IntegrationSettings()
+        extras = (try? c.decodeIfPresent(ExtrasSettings.self, forKey: .extras)) ?? ExtrasSettings()
         welcomeShown = try c.decodeIfPresent(Bool.self, forKey: .welcomeShown) ?? false
     }
 }
@@ -130,10 +143,15 @@ public struct NoticeSettings: Codable, Sendable, Equatable {
     public var finishedSeconds: Double = 7
     public var waitingSeconds: Double = 15
     public var sound = false
+    /// Spend alerts stay until dismissed, so they have no duration.
+    public var spend = true
+    /// A quota window heading to run out before it resets. At most once a window,
+    /// so it is on by default.
+    public var runOut = true
 
     public init() {}
 
-    enum CodingKeys: String, CodingKey { case finished, waiting, finishedSeconds, waitingSeconds, sound }
+    enum CodingKeys: String, CodingKey { case finished, waiting, finishedSeconds, waitingSeconds, sound, spend, runOut }
 
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
@@ -142,6 +160,8 @@ public struct NoticeSettings: Codable, Sendable, Equatable {
         finishedSeconds = min(max(try c.decodeIfPresent(Double.self, forKey: .finishedSeconds) ?? 7, 2), 60)
         waitingSeconds = min(max(try c.decodeIfPresent(Double.self, forKey: .waitingSeconds) ?? 15, 2), 120)
         sound = try c.decodeIfPresent(Bool.self, forKey: .sound) ?? false
+        spend = try c.decodeIfPresent(Bool.self, forKey: .spend) ?? true
+        runOut = try c.decodeIfPresent(Bool.self, forKey: .runOut) ?? true
     }
 }
 
@@ -154,16 +174,195 @@ public struct AppsSettings: Codable, Sendable, Equatable {
     /// Select the exact terminal tab by tty where the terminal supports it. Costs one
     /// Automation permission prompt per terminal app the first time.
     public var selectTerminalTabs = true
+    /// End an editor's agent process that was left running for a conversation its
+    /// window no longer shows, once it has been quiet for `lingeringQuiet`. Off
+    /// unless chosen, because it stops a process this app did not start.
+    public var endLingeringProcesses = false
 
     public init() {}
 
-    enum CodingKeys: String, CodingKey { case additional, defaultTerminalBundleID, selectTerminalTabs }
+    enum CodingKeys: String, CodingKey { case additional, defaultTerminalBundleID, selectTerminalTabs, endLingeringProcesses }
 
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         additional = (try? c.decodeIfPresent([KnownApp].self, forKey: .additional)) ?? []
         defaultTerminalBundleID = try c.decodeIfPresent(String.self, forKey: .defaultTerminalBundleID)
         selectTerminalTabs = try c.decodeIfPresent(Bool.self, forKey: .selectTerminalTabs) ?? true
+        endLingeringProcesses = try c.decodeIfPresent(Bool.self, forKey: .endLingeringProcesses) ?? false
+    }
+}
+
+/// Better sources than the files on disk, each off until a person turns it on, each
+/// listed in SECURITY.md with what it writes and runs. With all of them off the app
+/// opens no socket, runs no CLI, reads no Claude sign-in and writes nothing outside
+/// its own folder.
+///
+/// Logins are kept by folder. An entry is saved as `Bridge.loginFolder` spells the
+/// folder when it is turned on, and is compared only at the moment of use, with both
+/// sides looked up on disk as they are then (`Bridge.sameLogin`): a folder that has
+/// since become a link, or stopped being one, is still the same login, and a saved
+/// folder that is not there any more is no login at all. Turning a login off takes
+/// out every entry that is the same folder now, or the same path to the letter
+/// (`Bridge.namesLogin`), so an entry whose folder is gone can still be taken out.
+///
+/// Answering permission prompts is not kept here but in its own record
+/// (`AnsweringRecord`); a `claudeAnswering` key in the file is ignored.
+public struct IntegrationSettings: Codable, Sendable, Equatable {
+    /// Claude login homes whose status line hands its numbers to the app. Turned on
+    /// by installing it from Settings, which edits that login's `settings.json`.
+    ///
+    /// Both lists are made one spelling per path where they are taken in: when the file
+    /// is read (`init(from:)`) and at the owner's Turn on (`set`, as
+    /// `Bridge.loginFolder` spells it). Not on every assignment: a waiting switch put
+    /// back on top of the file (`SettingsKeeper`) works on the entries as text only, and
+    /// spelling them again would look on disk.
+    public var claudeStatusLine: Set<String> = []
+    /// Claude login homes whose lifecycle events reach the app, observed only.
+    public var claudeHooks: Set<String> = []
+    /// Lists Claude background sessions by running `claude agents --json --all` for
+    /// each login on a slow timer.
+    public var claudeBackgroundSessions = false
+    /// Asks Anthropic's usage endpoint for each Claude login's limits, with the
+    /// sign-in token Claude Code stored. Off unless chosen: Anthropic says that
+    /// sign-in is for Claude Code and its own apps, so whether to use it here is the
+    /// owner's call. Off, no Claude token is read or kept, no request is sent, and the
+    /// limits come from the status line.
+    public var claudeUsageRequest = false
+
+    public init() {}
+
+    /// Spellings of one path made one: the home folder sign expanded, and `.`, `..` and
+    /// extra slashes taken out. Links are left as they are: whether an entry is a login
+    /// is asked only at the moment of use, so a saved entry never changes with the disk.
+    /// Foundation still asks the disk whether a path without a leading `/private` is
+    /// there, so this runs only where the lists are taken in.
+    static func logins(_ homes: Set<String>) -> Set<String> {
+        Set(homes.map(standardized))
+    }
+
+    static func standardized(_ path: String) -> String {
+        URL(fileURLWithPath: (path as NSString).expandingTildeInPath).standardizedFileURL.path
+    }
+
+    /// Whether `logins` holds the login at `home`, as the disk is now.
+    public static func holds(_ logins: Set<String>, home: String) -> Bool {
+        logins.contains { Bridge.sameLogin($0, home) }
+    }
+
+    /// Whether the status line or the events need the app's socket open.
+    public var listens: Bool { !claudeStatusLine.isEmpty || !claudeHooks.isEmpty }
+
+    /// The logins of the status line or the events. Answering is not kept here
+    /// (`AnsweringRecord`), so it has none.
+    public func logins(_ part: ClaudeIntegration.Part) -> Set<String> {
+        switch part {
+        case .statusLine: claudeStatusLine
+        case .hooks: claudeHooks
+        case .answering: []
+        }
+    }
+
+    public func isOn(_ part: ClaudeIntegration.Part, home: String) -> Bool {
+        Self.holds(logins(part), home: home)
+    }
+
+    /// The status line or the events on or off for a login. Answering is not kept here
+    /// (`AnsweringRecord`), so it is left alone.
+    public mutating func set(_ part: ClaudeIntegration.Part, home: String, on: Bool) {
+        var entries = logins(part)
+        if on {
+            guard !isOn(part, home: home) else { return }
+            entries.insert(Bridge.loginFolder(home))
+        } else {
+            entries = entries.filter { !Bridge.namesLogin($0, home) }
+        }
+        setLogins(part, entries)
+    }
+
+    /// The status line or events list replaced by `entries`, as given, as text: nothing
+    /// is spelled again or looked up on disk. Answering is not kept here
+    /// (`AnsweringRecord`), so it is left alone.
+    public mutating func setLogins(_ part: ClaudeIntegration.Part, _ entries: Set<String>) {
+        switch part {
+        case .statusLine: claudeStatusLine = entries
+        case .hooks: claudeHooks = entries
+        case .answering: break
+        }
+    }
+
+    enum CodingKeys: String, CodingKey { case claudeStatusLine, claudeHooks, claudeBackgroundSessions, claudeUsageRequest }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        claudeStatusLine = Self.logins(Self.folders(c, .claudeStatusLine))
+        claudeHooks = Self.logins(Self.folders(c, .claudeHooks))
+        claudeBackgroundSessions = (try? c.decodeIfPresent(Bool.self, forKey: .claudeBackgroundSessions)) ?? false
+        claudeUsageRequest = (try? c.decodeIfPresent(Bool.self, forKey: .claudeUsageRequest)) ?? false
+    }
+
+    /// The folders of a login list as the file gives them. A member that is not text,
+    /// such as a `null` left by a hand edit, is skipped: were it to empty the whole
+    /// list, the next save would write that, and the logins beside it would be gone.
+    /// A value that is no list at all reads as none.
+    private static func folders(_ c: KeyedDecodingContainer<CodingKeys>, _ key: CodingKeys) -> Set<String> {
+        guard var list = try? c.nestedUnkeyedContainer(forKey: key) else { return [] }
+        var found = Set<String>()
+        while !list.isAtEnd {
+            if (try? list.decodeNil()) == true { continue }
+            if let folder = try? list.decode(String.self) {
+                found.insert(folder)
+                continue
+            }
+            guard (try? list.decode(NotText.self)) != nil else { break }
+        }
+        return found
+    }
+
+    /// Reads past one list member of any other kind.
+    private struct NotText: Decodable {
+        init(from decoder: Decoder) throws {}
+    }
+}
+
+/// "Stop answering" against a Turn on still on its way. A Turn on waits on
+/// `claude --version`, a preview and a file write; a stop pressed meanwhile must not be
+/// undone when it finishes. Each stop raises `count`, a Turn on takes the count when it
+/// starts (`ticket`), and it may turn answering on only while the count is still that.
+/// Kept for the life of the app, so no reload can reset it.
+@MainActor
+public final class AnsweringStops {
+    public private(set) var count = 0
+
+    public init() {}
+
+    public var ticket: Int { count }
+
+    public func stop() {
+        count += 1
+    }
+
+    /// Whether a Turn on that began at `ticket` may still turn answering on.
+    public func mayTurnOn(_ ticket: Int) -> Bool {
+        ticket == count
+    }
+}
+
+/// Small opt-in extras that are not a vendor source: each off until chosen.
+public struct ExtrasSettings: Codable, Sendable, Equatable {
+    /// Hold off idle sleep while a session is working. The display may still sleep.
+    public var keepAwake = false
+    /// Ask each tracked provider's public status page for outages, on a slow timer.
+    /// A request to a new address, so off by default.
+    public var outageBadges = false
+
+    public init() {}
+
+    enum CodingKeys: String, CodingKey { case keepAwake, outageBadges }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        keepAwake = (try? c.decodeIfPresent(Bool.self, forKey: .keepAwake)) ?? false
+        outageBadges = (try? c.decodeIfPresent(Bool.self, forKey: .outageBadges)) ?? false
     }
 }
 
@@ -223,13 +422,17 @@ public struct StateThresholds: Codable, Sendable, Equatable {
     /// the only signal here: the Codex extension's server runs from `/`, so the
     /// process table can attribute no workspace to it and never reports it gone.
     public var openSessionHorizon: TimeInterval = 8 * 60 * 60
+    /// How long a lingering editor process must have been quiet before it is ended,
+    /// when that is turned on. Never under five minutes, so a conversation someone
+    /// has just switched back to is in the editor's saved state before it could be.
+    public var lingeringQuiet: TimeInterval = 15 * 60
     /// How often the usage endpoints are asked, at most.
     public var usageRefresh: TimeInterval = 300
 
     public init() {}
 
     enum CodingKeys: String, CodingKey {
-        case quietTurn, agentSilence, commandHold, commandAbandoned, attentionAfter, attentionAfterQuiet, executingGrace, settledWindow, pendingCallHorizon, openSessionHorizon, usageRefresh
+        case quietTurn, agentSilence, commandHold, commandAbandoned, attentionAfter, attentionAfterQuiet, executingGrace, settledWindow, pendingCallHorizon, openSessionHorizon, lingeringQuiet, usageRefresh
     }
 
     public init(from decoder: Decoder) throws {
@@ -245,6 +448,7 @@ public struct StateThresholds: Codable, Sendable, Equatable {
         settledWindow = try c.decodeIfPresent(TimeInterval.self, forKey: .settledWindow) ?? d.settledWindow
         pendingCallHorizon = try c.decodeIfPresent(TimeInterval.self, forKey: .pendingCallHorizon) ?? d.pendingCallHorizon
         openSessionHorizon = try c.decodeIfPresent(TimeInterval.self, forKey: .openSessionHorizon) ?? d.openSessionHorizon
+        lingeringQuiet = max(try c.decodeIfPresent(TimeInterval.self, forKey: .lingeringQuiet) ?? d.lingeringQuiet, 5 * 60)
         usageRefresh = max(try c.decodeIfPresent(TimeInterval.self, forKey: .usageRefresh) ?? d.usageRefresh, 60)
     }
 }

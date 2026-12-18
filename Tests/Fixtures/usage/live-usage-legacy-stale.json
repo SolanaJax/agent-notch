@@ -1,0 +1,48 @@
+{
+  "rateLimits" : {
+    "/Users/test/.claude-side" : {
+      "attempts" : 1,
+      "retryAt" : 817809000
+    }
+  },
+  "usage" : {
+    "claude" : {
+      "fetchedAt" : 817808280,
+      "gauges" : [
+        {
+          "detail" : "",
+          "group" : "Work",
+          "id" : "quota@Work",
+          "isEstimated" : false,
+          "label" : "Current Session",
+          "percentage" : 42,
+          "resetsAt" : 817822800
+        },
+        {
+          "detail" : "",
+          "group" : "Work",
+          "id" : "quota-week@Work",
+          "isEstimated" : false,
+          "label" : "Weekly",
+          "percentage" : 12,
+          "resetsAt" : 817948800
+        },
+        {
+          "detail" : "",
+          "group" : "Side",
+          "id" : "quota@Side",
+          "isEstimated" : false,
+          "label" : "Current Session",
+          "percentage" : 7,
+          "resetsAt" : 817822800
+        }
+      ],
+      "stale" : {
+        "Side" : {
+          "reason" : "token expired; use the CLI once to refresh it",
+          "since" : 817800000
+        }
+      }
+    }
+  }
+}

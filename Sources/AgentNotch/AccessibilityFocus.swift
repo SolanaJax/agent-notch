@@ -74,6 +74,45 @@ enum WorkspaceFocuser {
         return .nothing
     }
 
+    /// Where the person is looking relative to a session. `.window` only when the scan
+    /// matched the session's window and that window is the focused one of the app in
+    /// front, which takes Accessibility. `.application` when the app the session runs
+    /// in is in front but which window or tab is showing is not known. `.unknown` when
+    /// nothing is in front, or the session has neither a matched window nor a process
+    /// known for certain to be its own (`ApprovalGate.process`) to place it by. One
+    /// short AX read of the frontmost app, with a quarter-second limit, off the main
+    /// actor: it is blocking IPC into another app.
+    @MainActor
+    static func front(of session: AgentSession, process: AgentProcess?) async -> ApprovalGate.Front {
+        guard let app = NSWorkspace.shared.frontmostApplication else { return .unknown }
+        let pid = app.processIdentifier
+        let window = session.window
+        return await Task.detached(priority: .userInitiated) { () -> ApprovalGate.Front in
+            if let window, pid_t(window.processIdentifier) == pid {
+                return focusedWindowIs(window, pid: pid) ? .window : .application
+            }
+            if let process {
+                return ApprovalGate.front(ancestry: ProcessInfoReader.ancestry(of: process.pid), frontmost: pid)
+            }
+            // A matched window in another app could still be the wrong window when
+            // the session's own process is not known for certain: it may run in the
+            // app in front. With nothing certain to tell by, it is not known.
+            return .unknown
+        }.value
+    }
+
+    private static func focusedWindowIs(_ target: HostWindow, pid: pid_t) -> Bool {
+        guard accessibilityAllowed() else { return false }
+        let element = AXUIElementCreateApplication(pid)
+        AXUIElementSetMessagingTimeout(element, 0.25)
+        var result: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(element, kAXFocusedWindowAttribute as CFString, &result) == .success,
+              let value = result, CFGetTypeID(value) == AXUIElementGetTypeID() else { return false }
+        let window = value as! AXUIElement
+        return (stringAttribute(kAXTitleAttribute, of: window) ?? "") == target.title
+            && stringAttribute(kAXDocumentAttribute, of: window) == target.documentURL
+    }
+
     @MainActor
     private static func activate(_ app: NSRunningApplication) {
         app.activate()

@@ -1,0 +1,37 @@
+{
+  "model": "opus",
+  "env": {
+    "FOO": "bar \u00e9 \"quoted\" /slash"
+  },
+  "cleanupPeriodDays": 30,
+  "ratio": 1.50,
+  "hooks": {
+    "Stop": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "say done"
+          }
+        ]
+      }
+    ],
+    "PreToolUse": [
+      {
+        "matcher": "Bash",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "~/bin/guard.sh"
+          }
+        ]
+      }
+    ]
+  },
+  "statusLine": {
+    "type": "command",
+    "command": "~/bin/line.sh --color 'auto'",
+    "padding": 1
+  },
+  "enabledPlugins": {}
+}

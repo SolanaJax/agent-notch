@@ -15,4 +15,6 @@ if [[ -z ${SDKROOT:-} ]]; then
   [[ -n $sdk_root ]] && export SDKROOT=$sdk_root
 fi
 export CLANG_MODULE_CACHE_PATH="$project_dir/.build/clang-module-cache"
+# The bridge checks run the built helper, so it is built first, into the same folder.
+swift build --disable-sandbox --product agentnotch-bridge
 swift run --disable-sandbox agentnotch-selftest "$project_dir/Tests/Fixtures"

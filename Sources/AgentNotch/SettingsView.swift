@@ -32,6 +32,35 @@ struct SettingsView: View {
     @ObservedObject var settings: SettingsModel
 
     var body: some View {
+        VStack(spacing: 0) {
+            // Above the tabs, so a change that could not be saved is seen from any tab.
+            if let problem = settings.problem {
+                Text(problem)
+                    .font(.callout).foregroundStyle(.red)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(.horizontal, 16).padding(.vertical, 8)
+            }
+            // The one way past an answering record that cannot be read. Nothing is
+            // guessed: the old file is kept, and everything starts off.
+            if settings.recordUnreadable {
+                HStack {
+                    Spacer()
+                    Button("Start a new record") { settings.startNewRecord() }
+                }
+                .padding(.horizontal, 16).padding(.bottom, 8)
+            }
+            if let notice = settings.notice {
+                Text(notice)
+                    .font(.callout).foregroundStyle(.orange)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(.horizontal, 16).padding(.vertical, 8)
+            }
+            tabs
+        }
+        .frame(width: 640, height: 560)
+    }
+
+    private var tabs: some View {
         TabView {
             GeneralTab(model: model, settings: settings)
                 .tabItem { Label("General", systemImage: "gearshape") }
@@ -41,10 +70,11 @@ struct SettingsView: View {
                 .tabItem { Label("Appearance", systemImage: "sidebar.left") }
             AppsTab(settings: settings)
                 .tabItem { Label("Apps", systemImage: "macwindow") }
+            ExtrasTab(model: model, settings: settings, extras: model.extras)
+                .tabItem { Label("Extras", systemImage: "puzzlepiece.extension") }
             AdvancedTab(settings: settings)
                 .tabItem { Label("Advanced", systemImage: "slider.horizontal.3") }
         }
-        .frame(width: 640, height: 560)
     }
 }
 
@@ -82,6 +112,12 @@ private struct GeneralTab: View {
                     Text("\(Int(settings.settings.notices.waitingSeconds)) s").monospacedDigit().frame(width: 36, alignment: .trailing)
                 }
                 .disabled(!settings.settings.notices.waiting)
+                Toggle("When a monthly spend cap needs attention", isOn: $settings.settings.notices.spend)
+                Text("For logins billed by spend: heading over the cap, 75% and 90% spent, and the cap reached. Stays until you click it.")
+                    .font(.callout).foregroundStyle(.secondary)
+                Toggle("When a limit will run out before it resets", isOn: $settings.settings.notices.runOut)
+                Text("At the rate used so far. Once per window at most, so it cannot repeat.")
+                    .font(.callout).foregroundStyle(.secondary)
                 Toggle("Play a sound", isOn: $settings.settings.notices.sound)
             }
             Section("Permissions") {
@@ -406,7 +442,7 @@ private struct AppearanceTab: View {
             } else {
                 Section("Menu bar") {
                     Toggle("Show the numbers beside each ring", isOn: $settings.settings.notch.menuBarPercentage)
-                    Text("The ring shows the current session window; two logins show as two halves and two numbers. Colour is pressure: green below 50%, yellow to 75%, orange to 90%, red above.")
+                    Text("The ring shows the current session window; two logins show as two halves and two numbers. Colour is pressure: green below 50%, yellow to 75%, orange to 90%, red above. Once a tenth of a window has passed, the colour shows where it is heading by its reset at the rate so far, as a spend cap's does for the month.")
                         .font(.callout).foregroundStyle(.secondary)
                 }
             }
@@ -487,6 +523,15 @@ private struct AppsTab: View {
 
     var body: some View {
         Form {
+            Section("Editor sessions") {
+                Toggle("End Claude processes left behind by an editor", isOn: $settings.settings.apps.endLingeringProcesses)
+                if settings.settings.apps.endLingeringProcesses && settings.recordUnreadable {
+                    Text("Held off for now: AgentNotch's answering record (answering.json) cannot be read. This setting is kept and counts again once the record can be read. Start a new record turns it off.")
+                        .font(.callout).foregroundStyle(.red)
+                }
+                Text("The Claude extension keeps a process running for every conversation a panel has opened, until the window closes. This ends one once another has replaced it in the same window and folder, it has been idle for \(Int(settings.settings.advanced.lingeringQuiet / 60)) minutes, and the window no longer shows it. The conversation stays in the history and can be resumed.")
+                    .font(.callout).foregroundStyle(.secondary)
+            }
             Section("Terminal sessions") {
                 Toggle("Select the exact terminal tab when the terminal supports it", isOn: $settings.settings.apps.selectTerminalTabs)
                 Text("Terminal and iTerm2 expose each tab's tty. macOS asks once for Automation permission per terminal app.")
@@ -649,9 +694,9 @@ private struct AdvancedTab: View {
                 }
                 HStack {
                     Button("Reveal in Finder", action: settings.revealSettingsFile)
-                    Button("Reload from disk", action: settings.reloadIfChanged)
+                    Button("Reload from disk", action: settings.reloadFromDisk)
                     Spacer()
-                    Button("Reset all settings", role: .destructive) { settings.settings = AppSettings() }
+                    Button("Reset all settings", role: .destructive, action: settings.reset)
                 }
             }
         }

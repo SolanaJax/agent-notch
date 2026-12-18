@@ -16,11 +16,13 @@ which survives rebuilds. Grant once, keep it. `./scripts/setup-signing.sh --unin
 
 ## Why keychain dialogs are rare
 
+This section only applies to Claude with **Ask Anthropic for Claude usage** on in **Settings → Extras**. Off, which is the default, the app reads no Claude token and keeps no copy of one.
+
 The stable identity settles Accessibility but not the keychain, which has a second gate. Since macOS Sierra every item carries a partition list naming the apps allowed in, identified by Team ID, or by cdhash when the certificate has no Team ID. A rebuild is a new cdhash and a stranger to that list. Claude Code itself sometimes resets the whole list when it refreshes a token, throwing out every grant the user ever gave.
 
 So per-app grants to that item are not durable, and the app does not lean on them. Reads go silently, in this order: a `.credentials.json` file if the login has one, the app's own cached copy, Claude Code's item directly, and then through `/usr/bin/security`, the same tool Claude Code writes the item with, which the item's own access list always readmits. That last path needs no per-app grant, survives rebuilds and list resets alike, and stays strictly read-only. A dialog can only appear if every silent path fails.
 
-The app keeps its own copy of each Claude token in a keychain item it owns, `AgentNotch-credentials-<hash>`, because an app reads its own items without a dialog. That copy is the only keychain item it ever writes or deletes.
+The app keeps its own copy of each Claude token it read from the keychain in a keychain item it owns, `AgentNotch-credentials-<hash>`, because an app reads its own items without a dialog. Those copies are the only keychain items it ever writes or deletes. Turning the switch off deletes them all, found by their label and name, so also one of a login hidden or removed since.
 
 ## Distributing a build
 

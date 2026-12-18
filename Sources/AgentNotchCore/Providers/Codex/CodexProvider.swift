@@ -132,6 +132,13 @@ public struct CodexProvider: ProviderPlugin {
         }
     }
 
+    /// When `auth.json` was last written, which the CLI does each time it refreshes
+    /// the token. Nil when the token comes from the keychain or the file is missing.
+    public func credentialRevision(for account: ProviderAccount) -> String? {
+        let attributes = try? FileManager.default.attributesOfItem(atPath: account.home.appending(path: "auth.json").path)
+        return (attributes?[.modificationDate] as? Date).map { String(format: "%.3f", $0.timeIntervalSince1970) }
+    }
+
     /// Shape written by the Codex CLI: `{ "tokens": { access_token, account_id } }`.
     /// An `OPENAI_API_KEY`-only file cannot serve the usage API, so it is rejected.
     /// Codex stores no explicit expiry beside the token, but its access token is a JWT
@@ -189,11 +196,10 @@ public struct CodexProvider: ProviderPlugin {
         func append(_ window: Any?, namePrefix: String?) {
             guard let window = window as? [String: Any],
                   let percent = JSON.number(window["used_percent"]) else { return }
-            let seconds = JSON.number(window["limit_window_seconds"]) ?? 0
-            let isWeekly = seconds > 86_400
-            let base = isWeekly ? "Weekly" : "Current session"
-            let label = namePrefix.map { "\($0) \(base.lowercased())" } ?? base
-            let id = namePrefix == nil ? (isWeekly ? "quota-weekly" : "quota") : "quota-\(label)"
+            let seconds = JSON.number(window["limit_window_seconds"])
+            let kind = windowKind(seconds: seconds ?? 0)
+            let label = namePrefix.map { "\($0) \(kind.label.lowercased())" } ?? kind.label
+            let id = namePrefix == nil ? kind.id : "quota-\(label)"
             guard seen.insert(id).inserted else { return }
             let reset = JSON.number(window["reset_at"]).map { Date(timeIntervalSince1970: $0) }
                 ?? JSON.number(window["reset_after_seconds"]).map { Date(timeIntervalSinceNow: $0) }
@@ -202,7 +208,8 @@ public struct CodexProvider: ProviderPlugin {
                 label: label,
                 percentage: percent,
                 detail: reset.map { "resets \($0.relativeAgentFutureDescription)" } ?? "live",
-                resetsAt: reset
+                resetsAt: reset,
+                windowLength: seconds
             ))
         }
 
@@ -225,6 +232,17 @@ public struct CodexProvider: ProviderPlugin {
         }
         return gauges
     }
+
+    /// A window by its length: up to a day is the session window, up to eight days
+    /// the weekly one, and anything longer is named by its days. Codex also sends
+    /// 30-day windows, which "longer than a day" used to call weekly. An unknown
+    /// length (0) stays the session window, as before.
+    public static func windowKind(seconds: Double) -> (label: String, id: String) {
+        guard seconds.isFinite, seconds > 86_400 else { return ("Current session", "quota") }
+        guard seconds > 8 * 86_400 else { return ("Weekly", "quota-weekly") }
+        let days = Int(min(seconds / 86_400, 10_000).rounded())
+        return ("\(days)-day", "quota-\(days)d")
+    }
 }
 
 /// Fold state for a Codex rollout.
@@ -235,11 +253,13 @@ public struct CodexTranscriptFolder: TranscriptFolder {
     var model: String?
     var lastActive: Date?
     var lastEvent = ""
+    var lastRunFailed = false
     var currentContextTokens: Double?
     var contextWindow: Double?
     var quota: Double?
     var quotaMinutes: Int?
     var quotaReset: Date?
+    var quotaReadAt: Date?
     var branch: String?
     var isTopLevelUserSession = true
     var source: SessionSource = .unknown
@@ -293,23 +313,47 @@ public struct CodexTranscriptFolder: TranscriptFolder {
                 contextWindow = JSON.number(info["model_context_window"]) ?? contextWindow
                 let limits = JSON.dictionary(info["rate_limits"]) ?? JSON.dictionary(payload["rate_limits"]) ?? [:]
                 let primary = JSON.dictionary(limits["primary"]) ?? [:]
-                quota = JSON.number(primary["used_percent"]) ?? quota
-                quotaMinutes = JSON.number(primary["window_minutes"]).flatMap { Int(exactly: $0.rounded()) } ?? quotaMinutes
-                quotaReset = Date.parseAgentTimestamp(primary["resets_at"]) ?? quotaReset
+                // One reading is taken whole: keeping each field's last value on its
+                // own mixed a later reading's percentage with an earlier one's window.
+                if let used = JSON.number(primary["used_percent"]) {
+                    quota = used
+                    quotaMinutes = JSON.number(primary["window_minutes"]).flatMap { Int(exactly: $0.rounded()) }
+                    quotaReset = Date.parseAgentTimestamp(primary["resets_at"])
+                    quotaReadAt = timestamp
+                }
             }
-            if ["task_started", "task_complete", "turn_aborted"].contains(eventType ?? "") {
-                lastEvent = eventType ?? lastEvent
-                contextWindow = JSON.number(payload["model_context_window"]) ?? contextWindow
+            if let eventType, let lifecycle = Self.lifecycle[eventType] {
+                noteLifecycle(lifecycle, payload: payload)
             }
         case "turn_context":
             model = JSON.string(payload["model"]) ?? model
             contextWindow = JSON.number(payload["model_context_window"]) ?? contextWindow
-        case "task_started", "task_complete", "turn_aborted":
+        case "token_usage_record":
+            // Written after every response with the model that answered. A
+            // turn_context comes once per turn, so in a long rollout the last one
+            // can sit in the middle part that is never read.
+            model = JSON.string(payload["model"]) ?? model
+        case let type? where Self.lifecycle[type] != nil:
             // Older logs put these event types at the root.
-            lastEvent = type ?? lastEvent
-            contextWindow = JSON.number(payload["model_context_window"]) ?? contextWindow
+            noteLifecycle(Self.lifecycle[type] ?? type, payload: payload)
         default: break
         }
+    }
+
+    /// Run lifecycle events under both names Codex has used, mapped to the older one.
+    private static let lifecycle = [
+        "task_started": "task_started", "turn_started": "task_started",
+        "task_complete": "task_complete", "turn_complete": "task_complete",
+        "turn_aborted": "turn_aborted"
+    ]
+
+    private mutating func noteLifecycle(_ event: String, payload: [String: Any]) {
+        lastEvent = event
+        // A completed turn carries an `error` object when it failed. Only whether
+        // there is one is kept: its message can quote the prompt or paths.
+        let error = payload["error"]
+        lastRunFailed = event == "task_complete" && error != nil && !(error is NSNull)
+        contextWindow = JSON.number(payload["model_context_window"]) ?? contextWindow
     }
 
     public func finalize(sessionID: String, now: Date) -> AgentSession? {
@@ -321,10 +365,15 @@ public struct CodexTranscriptFolder: TranscriptFolder {
         if let quota {
             let window = quotaMinutes.map { "\($0)-minute window" } ?? "rate-limit window"
             let reset = quotaReset.map { " · resets \($0.relativeAgentFutureDescription)" } ?? ""
-            gauges.append(UsageGauge(id: "quota", label: "Quota", percentage: quota, detail: window + reset))
+            // A weekly or 30-day primary window is not the session window, so it
+            // must not take the session window's id and ring.
+            let kind = CodexProvider.windowKind(seconds: Double(quotaMinutes ?? 0) * 60)
+            gauges.append(UsageGauge(id: kind.id, label: kind.id == "quota" ? "Quota" : kind.label, percentage: quota, detail: window + reset, resetsAt: quotaReset, windowLength: quotaMinutes.map { Double($0) * 60 }, readAt: quotaReadAt))
         }
         let state: SessionState = lastEvent == "task_started" && now.timeIntervalSince(lastActive) < thresholds.quietTurn ? .working : .idle
-        return AgentSession(id: "\(providerID):\(sessionID)", providerID: providerID, cwd: cwd, lastActive: lastActive, state: state, model: model, branch: branch, gauges: gauges, completionSignal: lastEvent == "task_complete", source: source)
+        var session = AgentSession(id: "\(providerID):\(sessionID)", providerID: providerID, cwd: cwd, lastActive: lastActive, state: state, model: model, branch: branch, gauges: gauges, completionSignal: lastEvent == "task_complete", source: source)
+        session.runFailed = lastRunFailed
+        return session
     }
 
     private static func nestedTokenTotal(_ value: Any?) -> Double? {
