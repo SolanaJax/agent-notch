@@ -753,7 +753,7 @@ final class OverlayController: ObservableObject {
                 })
                 guard ended else {
                     // Not asked, so a later scan may find it again and try.
-                    await MainActor.run { _ = self?.signalledLingering.remove(key) }
+                    await self?.notSignalled(key)
                     return
                 }
                 Log.sessions.notice("sent SIGTERM to lingering process \(process.pid, privacy: .public) for session \(process.sessionID, privacy: .public) in \(process.workspace, privacy: .public)")
@@ -768,6 +768,10 @@ final class OverlayController: ObservableObject {
         let latest = await hub.snapshot()
         guard settingsModel.endsLingeringProcesses else { return true }
         return process.isInUse(evidence: latest, scanned: scanned, listed: extras.listed, now: .now)
+    }
+
+    private func notSignalled(_ key: String) {
+        signalledLingering.remove(key)
     }
 
     /// Everything cached is suspect after sleep: windows, the Dock, the directories

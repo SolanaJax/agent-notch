@@ -139,7 +139,7 @@ final class ClaudeExtras: ObservableObject {
         let listener = BridgeListener(peer: Self.bridgePath, handler: { [weak self, hub] message in
             Task {
                 await hub.ingest(message)
-                await MainActor.run { self?.arrived(message) }
+                await self?.arrived(message)
             }
         }, requests: { [weak self] request, reply in
             Task { @MainActor in
