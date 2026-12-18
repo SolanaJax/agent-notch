@@ -138,7 +138,9 @@ func spawn(_ command: String) -> (pid: pid_t, input: Int32)? {
     posix_spawn_file_actions_addclose(&actions, pipeEnds[0])
     posix_spawn_file_actions_addclose(&actions, pipeEnds[1])
     var pid: pid_t = 0
-    let argv: [UnsafeMutablePointer<CChar>?] = ["/bin/sh", "-c", command].map { strdup($0) } + [nil]
+    // Typed on its own line: the Swift 6.0 compiler otherwise reads the strings as C pointers.
+    let words: [String] = ["/bin/sh", "-c", command]
+    let argv: [UnsafeMutablePointer<CChar>?] = words.map { strdup($0) } + [nil]
     defer { argv.forEach { free($0) } }
     let result = posix_spawn(&pid, "/bin/sh", &actions, nil, argv, environ)
     close(pipeEnds[0])

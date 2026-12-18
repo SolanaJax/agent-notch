@@ -841,10 +841,10 @@ if let codex {
 }
 let mixedRows = DashboardSnapshot(sessions: [
     row("storefront", 1, .working, minutesAgo: 0),
-    row("arena", 2, .idle, minutesAgo: 30),
-    row("Opsec-kb", 3, .waiting, minutesAgo: 5),
+    row("archive", 2, .idle, minutesAgo: 30),
+    row("Notes", 3, .waiting, minutesAgo: 5),
     row("agent-notch", 4, .idle, minutesAgo: 2),
-    row("developer-portal", 5, .working, minutesAgo: 1)
+    row("dashboard", 5, .working, minutesAgo: 1)
 ], scannedAt: date("2026-11-09T12:00:00Z"))
 expect(mixedRows.openSessions(for: "claude", now: date("2026-11-09T12:00:00Z")).map(\.processIdentifier) == [5, 3, 1, 4, 2], "Busy rows sort by folder name, idle rows below them newest first")
 
