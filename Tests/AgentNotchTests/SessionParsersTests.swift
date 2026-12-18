@@ -3,7 +3,7 @@ import XCTest
 @testable import AgentNotchCore
 
 /// A small XCTest mirror of the self-test for machines with Xcode. The complete
-/// suite is `swift run agentnotch-selftest Tests/Fixtures`.
+/// suite is `./scripts/self-test.sh`.
 final class SessionParsersTests: XCTestCase {
     func testCodexUsesCurrentTokenUsageAndRateLimit() {
         let session = parseCodex("codex", now: date("2026-08-30T10:07:00Z"))

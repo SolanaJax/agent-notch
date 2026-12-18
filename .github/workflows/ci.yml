@@ -16,7 +16,7 @@ jobs:
       - name: Toolchain
         run: swift --version
       - name: Self-test
-        run: swift run agentnotch-selftest Tests/Fixtures
+        run: ./scripts/self-test.sh
       - name: XCTest
         run: swift test
       - name: Release build

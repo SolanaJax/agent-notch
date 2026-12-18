@@ -143,6 +143,13 @@ public struct NoticeSettings: Codable, Sendable, Equatable {
     public var finishedSeconds: Double = 7
     public var waitingSeconds: Double = 15
     public var sound = false
+    /// Names of installed sounds, as `soundNames(in:)` lists them. A name with no
+    /// sound behind it plays nothing.
+    public var finishedSound = "Glass"
+    /// Also played with a permission card.
+    public var waitingSound = "Tink"
+    /// Spend and run-out notices.
+    public var alertSound = "Sosumi"
     /// Spend alerts stay until dismissed, so they have no duration.
     public var spend = true
     /// A quota window heading to run out before it resets. At most once a window,
@@ -151,7 +158,7 @@ public struct NoticeSettings: Codable, Sendable, Equatable {
 
     public init() {}
 
-    enum CodingKeys: String, CodingKey { case finished, waiting, finishedSeconds, waitingSeconds, sound, spend, runOut }
+    enum CodingKeys: String, CodingKey { case finished, waiting, finishedSeconds, waitingSeconds, sound, finishedSound, waitingSound, alertSound, spend, runOut }
 
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
@@ -160,8 +167,20 @@ public struct NoticeSettings: Codable, Sendable, Equatable {
         finishedSeconds = min(max(try c.decodeIfPresent(Double.self, forKey: .finishedSeconds) ?? 7, 2), 60)
         waitingSeconds = min(max(try c.decodeIfPresent(Double.self, forKey: .waitingSeconds) ?? 15, 2), 120)
         sound = try c.decodeIfPresent(Bool.self, forKey: .sound) ?? false
+        finishedSound = try c.decodeIfPresent(String.self, forKey: .finishedSound) ?? "Glass"
+        waitingSound = try c.decodeIfPresent(String.self, forKey: .waitingSound) ?? "Tink"
+        alertSound = try c.decodeIfPresent(String.self, forKey: .alertSound) ?? "Sosumi"
         spend = try c.decodeIfPresent(Bool.self, forKey: .spend) ?? true
         runOut = try c.decodeIfPresent(Bool.self, forKey: .runOut) ?? true
+    }
+
+    /// The sounds in these folders by the name `NSSound(named:)` takes, each once.
+    public static func soundNames(in folders: [URL]) -> [String] {
+        let kinds: Set<String> = ["aiff", "aif", "wav", "caf", "mp3", "m4a"]
+        let files = folders.flatMap { (try? FileManager.default.contentsOfDirectory(at: $0, includingPropertiesForKeys: nil, options: .skipsHiddenFiles)) ?? [] }
+        let names = files.filter { kinds.contains($0.pathExtension.lowercased()) }.map { $0.deletingPathExtension().lastPathComponent }
+
+        return Set(names).sorted()
     }
 }
 

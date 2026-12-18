@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- The notice sounds can be chosen in **Settings**, one each for a run that finishes, a run that stops for your input, and a limit or spend alert (`notices.finishedSound`, `notices.waitingSound`, `notices.alertSound`). The list has the system sounds and any sound file in `~/Library/Sounds`, and picking one plays it. The defaults are the sounds played before.
+
 - Asking Anthropic for Claude usage is now a switch in **Settings › Extras**, off by default: **Ask Anthropic for Claude usage** (`integrations.claudeUsageRequest`). It uses the sign-in token Claude Code stored, and Anthropic says that sign-in is for Claude Code and its own apps, so it is your choice. Off, no Claude token is read, no request goes to `api.anthropic.com`, every keychain copy of a token the app kept is deleted, and the 5-hour and weekly limits come from the status line. If you used an earlier build and want the per-model weekly limits, or an Enterprise seat's monthly spend, back, turn the switch on. Codex and Cursor are asked as before.
 
 - **Settings › Extras**, better sources for Claude and a few small extras, each off until you turn it on. With all of them off the app behaves as before: no socket, no CLI run, nothing written outside its own folder. SECURITY.md lists what each one writes, where, and how to undo it.

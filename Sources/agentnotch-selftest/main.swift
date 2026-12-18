@@ -6,7 +6,7 @@ import SQLite3
 import Security
 
 // Framework-free checks against the fixtures in Tests/Fixtures. Runs with the
-// Command Line Tools alone: `swift run agentnotch-selftest Tests/Fixtures`.
+// Command Line Tools alone: `./scripts/self-test.sh`, which builds the helper first.
 
 guard CommandLine.arguments.count == 2 else {
     print("usage: agentnotch-selftest <fixtures-directory>")
@@ -2425,6 +2425,26 @@ expect(quietRunOut.ingest([hot], providerID: "claude", now: date("2030-01-01T02:
 expect(quietRunOut.ingest([fiveHour(100, read: "2030-01-01T02:00:00Z")], providerID: "claude", now: date("2030-01-01T02:05:00Z")).isEmpty, "A window already used up raises no run-out notice")
 expect(AppSettings().notices.runOut && (try? JSONDecoder().decode(AppSettings.self, from: Data(#"{"notices":{"spend":false}}"#.utf8)))?.notices.runOut == true, "Run-out notices are on by default, also in an older settings file")
 expect((try? JSONDecoder().decode(AppSettings.self, from: Data(#"{"notices":{"runOut":false}}"#.utf8)))?.notices.runOut == false, "Run-out notices can be turned off")
+do {
+    let older = (try? JSONDecoder().decode(AppSettings.self, from: Data(#"{"notices":{"sound":true}}"#.utf8)))?.notices
+    expect(older?.finishedSound == "Glass" && older?.waitingSound == "Tink" && older?.alertSound == "Sosumi" && older == { var n = NoticeSettings(); n.sound = true; return n }(),
+           "An older settings file keeps the sounds the app always played")
+    let chosen = (try? JSONDecoder().decode(AppSettings.self, from: Data(#"{"notices":{"finishedSound":"Hero","waitingSound":"Pop","alertSound":"Funk"}}"#.utf8)))
+    expect(chosen?.notices.finishedSound == "Hero" && chosen?.notices.waitingSound == "Pop" && chosen?.notices.alertSound == "Funk", "Each notice sound is read from the file")
+    let saved = chosen.flatMap { try? JSONEncoder().encode($0) }.flatMap { try? JSONDecoder().decode(AppSettings.self, from: $0) }
+    expect(saved != nil && saved?.notices == chosen?.notices, "The chosen sounds are written back to the file")
+
+    let sounds = FileManager.default.temporaryDirectory.appendingPathComponent("agentnotch-sounds-\(UUID().uuidString)")
+    let mine = sounds.appendingPathComponent("mine"), system = sounds.appendingPathComponent("system")
+    for folder in [mine, system] { try? FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true) }
+    for file in [mine.appendingPathComponent("Zap.WAV"), mine.appendingPathComponent("Glass.aiff"), mine.appendingPathComponent("notes.txt"), mine.appendingPathComponent(".Hidden.aiff"),
+                 system.appendingPathComponent("Glass.aiff"), system.appendingPathComponent("Tink.aiff")] {
+        try? Data().write(to: file)
+    }
+    expect(NoticeSettings.soundNames(in: [mine, system, sounds.appendingPathComponent("missing")]) == ["Glass", "Tink", "Zap"],
+           "Installed sounds are listed by name, each once, in order, and a missing folder, a hidden file or another kind of file adds nothing")
+    try? FileManager.default.removeItem(at: sounds)
+}
 
 runBridgeChecks()
 runIntegrationChecks()

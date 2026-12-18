@@ -23,7 +23,7 @@ let package = Package(
         .executableTarget(name: "agentnotch-bridge", dependencies: ["AgentNotchBridgeKit"]),
         // The overlay app: panels, views, settings window, window focusing.
         .executableTarget(name: "AgentNotch", dependencies: ["AgentNotchCore", "AgentNotchBridgeKit"]),
-        // Framework-free checks that run with the Command Line Tools alone: `swift run agentnotch-selftest Tests/Fixtures`.
+        // Framework-free checks that run with the Command Line Tools alone: `./scripts/self-test.sh`.
         .executableTarget(name: "agentnotch-selftest", dependencies: ["AgentNotchCore", "AgentNotchBridgeKit"]),
         .testTarget(name: "AgentNotchTests", dependencies: ["AgentNotchCore"], path: "Tests", sources: ["AgentNotchTests"], resources: [.copy("Fixtures")])
     ]

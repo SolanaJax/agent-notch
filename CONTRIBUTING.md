@@ -3,7 +3,7 @@
 ## Build and test
 
 ```sh
-./scripts/self-test.sh      # swift run agentnotch-selftest Tests/Fixtures
+./scripts/self-test.sh      # builds the bridge helper, then runs every check
 ./scripts/build-app.sh      # release build, signed, into dist/AgentNotch.app
 swift test                  # a small XCTest subset; needs Xcode
 ```

@@ -119,6 +119,12 @@ private struct GeneralTab: View {
                 Text("At the rate used so far. Once per window at most, so it cannot repeat.")
                     .font(.callout).foregroundStyle(.secondary)
                 Toggle("Play a sound", isOn: $settings.settings.notices.sound)
+                Group {
+                    SoundPicker(title: "Sound when a run finishes", name: $settings.settings.notices.finishedSound)
+                    SoundPicker(title: "Sound when a run stops for your input", name: $settings.settings.notices.waitingSound)
+                    SoundPicker(title: "Sound when a limit or spend cap needs attention", name: $settings.settings.notices.alertSound)
+                }
+                .disabled(!settings.settings.notices.sound)
             }
             Section("Permissions") {
                 HStack {
@@ -138,6 +144,26 @@ private struct GeneralTab: View {
 }
 
 // MARK: Providers
+
+/// Picking a sound plays it, so it is heard before it is needed.
+private struct SoundPicker: View {
+    let title: String
+    @Binding var name: String
+    @State private var installed: [String] = []
+
+    var body: some View {
+        Picker(title, selection: Binding(get: { name }, set: { name = $0; NSSound(named: $0)?.play() })) {
+            ForEach(names, id: \.self) { Text($0).tag($0) }
+        }
+        .onAppear {
+            let libraries = FileManager.default.urls(for: .libraryDirectory, in: [.userDomainMask, .localDomainMask, .systemDomainMask])
+            installed = NoticeSettings.soundNames(in: libraries.map { $0.appendingPathComponent("Sounds") })
+        }
+    }
+
+    /// A chosen sound that is no longer installed would otherwise leave the picker blank.
+    private var names: [String] { installed.contains(name) ? installed : installed + [name] }
+}
 
 private struct ProvidersTab: View {
     @ObservedObject var model: OverlayController

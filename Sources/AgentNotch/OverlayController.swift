@@ -506,7 +506,7 @@ final class OverlayController: ObservableObject {
             if current != showing { spendNotice = current }
             // A more severe alert taking the place of one nobody clicked is news.
             if let current, current.kind > showing.kind, settings.notices.sound, announcedSpend.insert(current.id).inserted {
-                NSSound(named: "Sosumi")?.play()
+                NSSound(named: settings.notices.alertSound)?.play()
             }
             // An empty panel left in front would still catch clicks.
             if current == nil, completionNotice == nil, runOutNotice == nil { completionPanel?.orderOut(nil) }
@@ -1150,7 +1150,7 @@ final class OverlayController: ObservableObject {
             // Where the person is looking takes an AX read, so the sound follows it.
             Task { [weak self] in
                 guard let self, await !self.soundIsQuiet(for: notice.session) else { return }
-                NSSound(named: notice.kind == .waiting ? "Tink" : "Glass")?.play()
+                NSSound(named: notice.kind == .waiting ? settings.notices.waitingSound : settings.notices.finishedSound)?.play()
             }
         }
         completionDismissTask?.cancel()
@@ -1170,7 +1170,7 @@ final class OverlayController: ObservableObject {
         runOutNotice = runOutQueue.removeFirst()
         positionCompletion()
         completionPanel?.orderFrontRegardless()
-        if settings.notices.sound { NSSound(named: "Sosumi")?.play() }
+        if settings.notices.sound { NSSound(named: settings.notices.alertSound)?.play() }
         completionDismissTask?.cancel()
         let seconds = settings.notices.waitingSeconds
         completionDismissTask = Task { [weak self] in
@@ -1196,7 +1196,7 @@ final class OverlayController: ObservableObject {
         spendNotice = alert
         positionCompletion()
         completionPanel?.orderFrontRegardless()
-        if settings.notices.sound, announcedSpend.insert(alert.id).inserted { NSSound(named: "Sosumi")?.play() }
+        if settings.notices.sound, announcedSpend.insert(alert.id).inserted { NSSound(named: settings.notices.alertSound)?.play() }
     }
 
     private func dismissCompletion() {
@@ -1321,7 +1321,7 @@ final class OverlayController: ObservableObject {
         completionPanel?.orderOut(nil)
         positionApproval()
         approvalPanel.orderFrontRegardless()
-        if !wasShowing, settings.notices.sound { NSSound(named: "Tink")?.play() }
+        if !wasShowing, settings.notices.sound { NSSound(named: settings.notices.waitingSound)?.play() }
     }
 
     /// Beside the notch on a side edge, clear of an open card; under Claude's ring on
