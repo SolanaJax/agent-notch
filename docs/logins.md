@@ -132,7 +132,7 @@ Do not put a bare `export CLAUDE_CONFIG_DIR=...` in `.zshrc` unless you want *ev
 
 The rule is only that the variable is set in the environment of the process that runs `claude`.
 
-- **Cursor and Windsurf** are VS Code forks with the same profiles and the same extension setting. The steps above apply unchanged.
+- **Grok Build (formerly Cursor) and Windsurf** are VS Code forks with the same profiles and the same extension setting. The steps above apply unchanged.
 - **JetBrains IDEs**: set the variable for the IDE process itself, or run Claude Code from a terminal profile inside it that exports the variable.
 - **Anything else**: launch it from a shell that has the variable exported.
 
@@ -150,10 +150,10 @@ Run `direnv allow` once. Any shell entering that folder is the work login, and a
 
 Two logins are two subscriptions, so their meters are never merged. An average would hide the login that is nearly out.
 
-- **The notch ring** splits into two half rings when a provider has exactly two logins, one per login, with both percentages under it. One login draws a full ring. Three or more fall back to a single ring showing the busiest session window, because quarter arcs cannot be labelled at that size.
+- **The notch ring** splits into halves for two logins and thirds for three. The arcs follow the card's alphabetical order, from left to right for two and left, bottom, right for three. Each third fills clockwise. Each arc shows the share of that login's weekly allowance used across all models. If there's no weekly reading, the arc uses the session window or, for spend-only logins, actual monthly spend. The arc colours match those meters on the card. The notch shows both numbers under the halves and only the busiest percentage under the thirds. One login gets a full ring. With four or more, one ring shows the busiest session window.
 - **The card** carries a headed block of meters per login: every quota window, each under its login's name.
 - **Every session row** is labelled with the login it belongs to, so a list of open sessions reads as work or personal at a glance.
-- **The menu bar item**, in menu bar mode, shows `54/12` for two logins.
+- **The menu bar item** uses the same arcs and can show all the numbers beside them, such as `41/80` or `41/80/12`, each in its arc's colour.
 
 Under **Settings → Providers → Claude → Logins**, each discovered home has a name field and a visibility toggle. Rename `default` to `Personal` if that reads better, and hide any home that is a backup rather than a login.
 
@@ -168,9 +168,11 @@ Transcripts record no account, so attribution walks four steps in order and stop
 
 Live sessions are therefore attributed exactly. A finished session in a folder both logins have used can be labelled with the wrong one, because the only remaining evidence is a folder both of them claim.
 
-## Cursor
+<a id="cursor"></a>
 
-One account per Cursor `User` directory, `~/Library/Application Support/Cursor/User` by default. The account read is the one the editor is signed into, taken from the editor's own store, so there is nothing to sign in to here. A second profile or install is another `User` directory, added under Settings → Providers → Cursor → Logins.
+## Grok Build
+
+One account per Grok Build desktop profile in a Cursor `User` directory, `~/Library/Application Support/Cursor/User` by default. The account read is the one the editor is signed into, taken from the editor's own store, so there is nothing to sign in to here. A second profile or install is another `User` directory, added under Settings → Providers → Cursor → Logins.
 
 ## Codex
 

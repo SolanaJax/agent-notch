@@ -413,6 +413,10 @@ public struct AgentSession: Identifiable, Sendable, Hashable {
     /// `claude-opus-5` -> `opus 5`, `gpt-5.6-sol` -> `gpt 5.6`.
     public var shortModelName: String? {
         guard let model, !model.isEmpty, model != "<synthetic>" else { return nil }
+        // Keep the release and family visible on the narrow session row.
+        let id = model.lowercased()
+        if id == "gpt-6.3-astra" || id.hasPrefix("gpt-6.3-astra-") { return "GPT-6.3 Astra" }
+        if id == "claude-fable-5-2" || id.hasPrefix("claude-fable-5-2-") { return "Fable 5.2" }
         let trimmed = model.replacingOccurrences(of: "claude-", with: "")
         let parts = trimmed.split(separator: "-").prefix(2)
         return parts.isEmpty ? nil : parts.joined(separator: " ")

@@ -1,6 +1,6 @@
 import Foundation
 
-/// Cursor's agent, read from the editor's own state. Cursor writes no transcript
+/// Grok Build desktop uses Cursor's provider ID, executable and data directory. Cursor writes no transcript
 /// this app could fold; what it keeps is a row per composer in the SQLite store it
 /// inherits from VS Code, with a flag while a run is in flight and another while it
 /// is blocked on the person, both live through the store's write-ahead log. Usage
@@ -9,7 +9,7 @@ import Foundation
 /// one created by signing in somewhere else.
 public struct CursorProvider: ProviderPlugin {
     public let id = "cursor"
-    public let displayName = "Cursor"
+    public let displayName = "Grok Build"
     public let glyphPathData = CursorGlyph.pathData
     public let accent = RGBA(0.780, 0.804, 0.902)
     /// The editor's main process. It runs from `/`, so the process table can say
@@ -18,7 +18,7 @@ public struct CursorProvider: ProviderPlugin {
     public let processNames: Set<String> = ["Cursor"]
     /// The process is the editor itself: what runs in its terminal, a person started.
     public let runsCommands = false
-    public let quotaUnavailableText = "Cursor has reported no usage yet."
+    public let quotaUnavailableText = "Grok Build has reported no usage yet."
 
     private static let usageURL = URL(string: "https://cursor.com/api/usage-summary")!
     /// Composers read per scan. The store keeps every chat ever opened; only the
@@ -43,12 +43,16 @@ public struct CursorProvider: ProviderPlugin {
         userDirectory.appending(path: "workspaceStorage", directoryHint: .isDirectory)
     }
 
-    /// Cursor is installed, or its store has been written this week. The store
+    /// Grok Build is installed, or its store has been written this week. The store
     /// outlives an uninstall, and an editor nobody has opened in a week is not worth
     /// a ring on every notch by default; Settings can still turn it on.
     public func isAvailable(home: URL) -> Bool {
-        let bundles = [URL(fileURLWithPath: "/Applications/Cursor.app"), home.appending(path: "Applications/Cursor.app")]
-        if bundles.contains(where: { FileManager.default.fileExists(atPath: $0.path) }) { return true }
+        let folders = [URL(fileURLWithPath: "/Applications"), home.appending(path: "Applications")]
+        for folder in folders {
+            for name in ["Grok Build.app", "Cursor.app"] {
+                if FileManager.default.fileExists(atPath: folder.appending(path: name).path) { return true }
+            }
+        }
         guard let modified = try? Self.store(in: Self.defaultHome(home: home)).resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate else { return false }
         return Date.now.timeIntervalSince(modified) < 7 * 86_400
     }
@@ -202,7 +206,7 @@ public struct CursorProvider: ProviderPlugin {
                 let gauges = Self.gauges(from: data)
                 return gauges.isEmpty ? .failed("nothing is metered on this plan") : UsageOutcome(gauges: gauges)
             case 401, 403:
-                return .failed("rejected the editor's session; sign in to Cursor again", unauthorized: true)
+                return .failed("rejected the editor's session; sign in to Grok Build again", unauthorized: true)
             case 429:
                 return .failed("rate limited", rateLimited: true, retryAfter: RetryAfter.seconds(from: http))
             default:

@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- Cursor now appears as Grok Build. Both Mac app names work with the same settings. The rings use the Codex and Grok Build marks, and session rows show the full GPT-6.3 Astra and Fable 5.2 model names.
+
+- With two or three logins, the ring splits into halves or thirds in card order. Each arc shows weekly usage across all models, or actual monthly spend for a spend-only login. For three logins the notch shows the busiest percentage and the menu bar can show all three.
+
 - The notice sounds can be chosen in **Settings**, one each for a run that finishes, a run that stops for your input, and a limit or spend alert (`notices.finishedSound`, `notices.waitingSound`, `notices.alertSound`). The list has the system sounds and any sound file in `~/Library/Sounds`, and picking one plays it. The defaults are the sounds played before.
 
 - Asking Anthropic for Claude usage is now a switch in **Settings › Extras**, off by default: **Ask Anthropic for Claude usage** (`integrations.claudeUsageRequest`). It uses the sign-in token Claude Code stored, and Anthropic says that sign-in is for Claude Code and its own apps, so it is your choice. Off, no Claude token is read, no request goes to `api.anthropic.com`, every keychain copy of a token the app kept is deleted, and the 5-hour and weekly limits come from the status line. If you used an earlier build and want the per-model weekly limits, or an Enterprise seat's monthly spend, back, turn the switch on. Codex and Cursor are asked as before.

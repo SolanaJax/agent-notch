@@ -510,7 +510,7 @@ let splitSnapshot = DashboardSnapshot(sessions: [], scannedAt: date("2026-10-12T
     ProviderAccount(providerID: "claude", id: "/p", name: "personal", home: URL(fileURLWithPath: "/p")),
     ProviderAccount(providerID: "claude", id: "/w", name: "work", home: URL(fileURLWithPath: "/w"))
 ])
-expect(splitSnapshot.headlineSegments(for: "claude").map(\.percentage) == [41, 80], "A spend-only login takes its half of the ring with its spend")
+expect(splitSnapshot.headlineSegments(for: "claude").compactMap { $0?.percentage } == [83, 80], "The two halves show weekly usage and actual monthly spend")
 // A login that kept its last numbers through a failed refresh arrives last; the
 // card and the ring still list logins alphabetically.
 let reordered = DashboardSnapshot(sessions: [], scannedAt: .now, live: ["claude": LiveUsage(gauges: [
@@ -519,7 +519,77 @@ let reordered = DashboardSnapshot(sessions: [], scannedAt: .now, live: ["claude"
     UsageGauge(id: "quota-seven-day", label: "All Models", percentage: 83, detail: "").grouped(as: "personal")
 ])])
 expect(reordered.quotaGauges(for: "claude").map(\.id) == ["quota@personal", "quota-seven-day@personal", "quota-spend@work"], "Meters are grouped alphabetically by login, each login's in its own order")
-expect(reordered.headlineSegments(for: "claude").compactMap(\.group) == ["personal", "work"], "The ring's halves follow the same order")
+let halfOrder: [String] = ["personal", "work"]
+expect(reordered.headlineSegments(for: "claude").compactMap { $0?.group } == halfOrder, "The ring's halves follow the same order")
+let mixedLogins = DashboardSnapshot(sessions: [], scannedAt: overrun.asOf, live: ["claude": LiveUsage(gauges: [
+    pacedGauge.grouped(as: "work"),
+    pacedGauge.grouped(as: "studio"),
+    UsageGauge(id: "quota", label: "Current Session", percentage: 12, detail: "").grouped(as: "studio"),
+    UsageGauge(id: "quota-seven-day", label: "All Models", percentage: 99, detail: "").grouped(as: "personal"),
+    UsageGauge(id: "quota", label: "Current Session", percentage: 41, detail: "").grouped(as: "personal")
+])])
+let mixedArcs = mixedLogins.headlineSegments(for: "claude").compactMap { $0 }
+expect(mixedArcs.map(\.percentage) == [99, 12, 80] && mixedArcs.last?.spend == overrun,
+       "Each login prefers its weekly limit, then a session window or spend when that is all it has")
+
+do {
+    let first = UsageGauge(id: "quota-seven-day", label: "All Models", percentage: 99, detail: "").grouped(as: "panda-merge")
+    let second = UsageGauge(id: "quota-seven-day", label: "All Models", percentage: 62, detail: "").grouped(as: "personal")
+    let scoped = UsageGauge(id: "quota-limit-fable", label: "Fable", percentage: 100, detail: "").grouped(as: "panda-merge")
+    let otherScoped = UsageGauge(id: "quota-limit-fable", label: "Fable", percentage: 90, detail: "").grouped(as: "personal")
+    let session = UsageGauge(id: "quota", label: "Current Session", percentage: 12, detail: "")
+    let spend = Spend(used: 1973.20, limit: 5000, currency: "USD", asOf: overrun.asOf)
+    let work = UsageGauge(id: "quota-spend", label: "Monthly spend", percentage: 39.464, detail: "", spend: spend).grouped(as: "work")
+    let readings: [UsageGauge] = [work, otherScoped, second, scoped, first]
+    func segments(_ gauges: [UsageGauge]) -> [UsageGauge?] {
+        DashboardSnapshot(sessions: [], scannedAt: overrun.asOf, live: ["claude": LiveUsage(gauges: gauges)])
+            .headlineSegments(for: "claude")
+    }
+    expect(segments([otherScoped, second, scoped, first]) == [first, second], "Both halves show All Models even when a model has hit its limit")
+    expect(segments(readings) == [first, second, work], "The three thirds show All Models and actual spend in card order")
+    expect(segments(readings).compactMap { $0.map { Int($0.percentage) } } == [99, 62, 39], "Three readings display as 99/62/39")
+    expect(segments([session.grouped(as: "personal")] + readings) == [first, second, work], "A five-hour window cannot replace weekly usage")
+    expect(segments(readings + [session.grouped(as: "fourth")]).isEmpty, "A weekly-only login counts towards the four-login fallback")
+    let codexWeek = UsageGauge(id: "quota-weekly", label: "Weekly", percentage: 64, detail: "").grouped(as: "a")
+    let codexReadings: [UsageGauge] = [session.grouped(as: "a"), codexWeek, session.grouped(as: "b")]
+    let codexSnapshot = DashboardSnapshot(sessions: [], scannedAt: .now, live: ["codex": LiveUsage(gauges: codexReadings)])
+    expect(codexSnapshot.headlineSegments(for: "codex").first == codexWeek, "A Codex weekly limit also wins over its session window")
+}
+
+do {
+    func matches(_ range: ClosedRange<Double>, _ start: Double, _ end: Double) -> Bool {
+        abs(range.lowerBound - start) < 1e-10 && abs(range.upperBound - end) < 1e-10
+    }
+    let layouts: [RingLayout] = [.notch, .menuBar]
+    for layout in layouts {
+        let left = layout.arc(index: 0, count: 2, percentage: 50)
+        let right = layout.arc(index: 1, count: 2, percentage: 50)
+        let gap = layout == .notch ? 0.03 : 0.045
+        expect(matches(left.track, 0.5 + gap, 1 - gap) && matches(left.fill, 0.75, 1 - gap),
+               "The left half fills down from twelve o'clock on the \(layout) ring")
+        expect(matches(right.track, gap, 0.5 - gap) && matches(right.fill, gap, 0.25),
+               "The right half mirrors the left on the \(layout) ring")
+
+        let centres: [Double] = [5.0 / 6, 0.5, 1.0 / 6]
+        for (index, centre) in centres.enumerated() {
+            let arc = layout.arc(index: index, count: 3, percentage: 50)
+            let halfWidth = 1.0 / 6 - gap
+            expect(matches(arc.track, centre - halfWidth, centre + halfWidth) && matches(arc.fill, centre - halfWidth, centre),
+                   "Third \(index) on the \(layout) ring fills clockwise in left, bottom, right order")
+            let empty = layout.arc(index: index, count: 3, percentage: 0)
+            let full = layout.arc(index: index, count: 3, percentage: 100)
+            expect(matches(empty.fill, centre - halfWidth, centre - halfWidth) && matches(full.fill, centre - halfWidth, centre + halfWidth),
+                   "Third \(index) on the \(layout) ring fills from empty to exactly its track")
+        }
+    }
+    // The chord between adjacent endpoints loses one radius to each round cap.
+    let full = (0..<3).map { RingLayout.menuBar.arc(index: $0, count: 3, percentage: 100).fill }
+    for index in full.indices {
+        let next = full[(index + 1) % full.count]
+        let turns = full[index].lowerBound - next.upperBound + (index == 2 ? 1 : 0)
+        expect(16 * sin(.pi * turns) - 1.8 > 1, "Full menu bar arc \(index) leaves a visible gap after the round caps")
+    }
+}
 // Spend alerts: once per account, kind and month, the most severe first, and kept
 // until dismissed.
 @MainActor func spendMeter(_ used: Double, _ asOf: String) -> [UsageGauge] {
@@ -866,9 +936,15 @@ if let codex {
     third.gauges = [UsageGauge(id: "quota", label: "Quota", percentage: 90, detail: "").grouped(as: "c")]
     let two = DashboardSnapshot(sessions: [first, second], scannedAt: .now)
     expect(two.headlineSegments(for: "codex").count == 2, "Two logins split the ring")
-    let three = DashboardSnapshot(sessions: [first, second, third], scannedAt: .now)
-    expect(three.headlineSegments(for: "codex").isEmpty, "Three logins do not split the ring")
-    expect(three.headlineGauge(for: "codex")?.percentage == 90, "Three logins show the busiest session window")
+    let three = DashboardSnapshot(sessions: [third, first, second], scannedAt: .now)
+    let arcs = three.headlineSegments(for: "codex").compactMap { $0 }
+    let cardOrder: [String] = ["a", "b", "c"]
+    expect(arcs.compactMap(\.group) == cardOrder && arcs.map(\.percentage) == [20, 70, 90], "Three logins split the ring in card order")
+    var fourth = codex
+    fourth.gauges = [UsageGauge(id: "quota", label: "Quota", percentage: 10, detail: "").grouped(as: "d")]
+    let four = DashboardSnapshot(sessions: [first, second, third, fourth], scannedAt: .now)
+    expect(four.headlineSegments(for: "codex").isEmpty, "Four logins do not split the ring")
+    expect(four.headlineGauge(for: "codex")?.percentage == 90, "Four logins show the busiest session window")
 }
 
 expect(ProviderRegistry.builtIn.map(\.id) == ["codex", "claude", "cursor"], "Built-in providers are registered in notch order")
@@ -883,9 +959,17 @@ expect(!ProviderRegistry.enabled(disabled).contains { $0.id == "codex" } && Prov
 // genuinely absent, so the check means the same on every machine.
 let emptyHome = FileManager.default.temporaryDirectory.appending(path: "agentnotch-home-\(UUID().uuidString)", directoryHint: .isDirectory)
 try? FileManager.default.createDirectory(at: emptyHome, withIntermediateDirectories: true)
-if !FileManager.default.fileExists(atPath: "/Applications/Cursor.app") {
+let desktopBundles = ["Grok Build.app", "Cursor.app"]
+if !desktopBundles.contains(where: { FileManager.default.fileExists(atPath: "/Applications/" + $0) }) {
     expect(!AppSettings().isEnabled(CursorProvider(), home: emptyHome), "A provider whose tool is not installed is off by default")
     expect(ProviderRegistry.enabled(AppSettings(), home: emptyHome).map(\.id) == ["codex", "claude"], "An uninstalled provider puts no ring on the notch")
+}
+expect(CursorProvider().displayName == "Grok Build", "Cursor settings use the new desktop name")
+for name in desktopBundles {
+    let bundle = emptyHome.appending(path: "Applications").appending(path: name)
+    try FileManager.default.createDirectory(at: bundle, withIntermediateDirectories: true)
+    expect(CursorProvider().isAvailable(home: emptyHome), "Recognise the user install of \(name)")
+    try FileManager.default.removeItem(at: bundle)
 }
 var optedIn = AppSettings()
 optedIn.update("cursor") { $0.enabled = true }
@@ -1686,9 +1770,19 @@ expect(cursorGauges.contains { $0.id == "quota-api" && $0.percentage == 19 }, "A
 expect(!cursorGauges.contains { $0.id == "quota-on-demand" }, "On-demand spend with no limit is not a meter")
 expect(cursorGauges.first?.resetsAt == Date.parseAgentTimestamp("2026-09-24T03:32:15.933Z"), "Cursor meters reset at the end of the billing cycle")
 expect(CursorProvider.gauges(from: Data("bad".utf8)).isEmpty, "Malformed Cursor usage rejection")
-let glyphTokens = CursorGlyph.pathData.split(separator: " ")
-expect(CursorGlyph.pathData.hasPrefix("M") && glyphTokens.contains("Z"), "The Cursor glyph is path data the brand reader understands")
-expect(glyphTokens.compactMap { Double($0.trimmingCharacters(in: .letters)) }.allSatisfy { (0...1).contains($0) }, "The Cursor glyph stays inside the unit box")
+for provider in [CodexProvider() as any ProviderPlugin, CursorProvider()] {
+    let glyph = provider.glyphPathData
+    let tokens = glyph.split(separator: " ")
+    expect(glyph.hasPrefix("M") && tokens.contains("Z"), "\(provider.displayName) has a closed path")
+    let numbers = tokens.compactMap { Double($0.trimmingCharacters(in: .letters)) }
+    expect(!numbers.isEmpty && numbers.allSatisfy { (0...1).contains($0) }, "\(provider.displayName) glyph fits its ring")
+}
+
+for (id, label) in [("gpt-6.3-astra", "GPT-6.3 Astra"), ("claude-fable-5-2", "Fable 5.2"), ("claude-opus-5", "opus 5")] {
+    let row = AgentSession(id: "sample", providerID: id.hasPrefix("gpt") ? "codex" : "claude",
+        cwd: "/sample", lastActive: .now, state: .working, model: id, branch: nil, gauges: [], completionSignal: false)
+    expect(row.shortModelName == label, "Show \(label) in the session list")
+}
 
 // MARK: Rate limiting
 

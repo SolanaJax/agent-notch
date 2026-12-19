@@ -34,15 +34,46 @@ struct MeterBar: View {
     }
 }
 
-/// Circular gauge used on the notch and in the menu bar: an outer ring for quota pressure and an inner
-/// ring that spins only while the agent is working, so activity reads at a glance
-/// without stealing the colour channel the usage ring needs.
+struct SplitRing: View {
+    let segments: [UsageGauge?]
+    let layout: RingLayout
+    let trackColor: Color
+    let lineWidth: CGFloat
+
+    static func number(_ reading: UsageGauge?, unavailable: Color) -> Text {
+        guard let reading else { return Text("—").foregroundStyle(unavailable) }
+        return Text(String(Int(reading.percentage))).foregroundStyle(Palette.meter(reading.percentage))
+    }
+
+    var body: some View {
+        let stroke = StrokeStyle(lineWidth: lineWidth, lineCap: .round)
+        ZStack {
+            ForEach(segments.indices, id: \.self) { index in
+                let gauge = segments[index]
+                let arc = layout.arc(index: index, count: segments.count, percentage: gauge?.percentage ?? 0)
+                Circle()
+                    .trim(from: arc.track.lowerBound, to: arc.track.upperBound)
+                    .stroke(trackColor, style: stroke)
+                if let gauge {
+                    let tint = Palette.meter(gauge.percentage)
+                    Circle()
+                        .trim(from: arc.fill.lowerBound, to: arc.fill.upperBound)
+                        .stroke(tint, style: stroke)
+                        .shadow(color: layout == .notch ? tint.opacity(0.7) : .clear, radius: 4)
+                        .animation(.spring(response: 0.6, dampingFraction: 0.85), value: gauge.percentage)
+                }
+            }
+        }
+        .rotationEffect(.degrees(-90))
+    }
+}
+
+/// The inner ring spins only while the agent is working, leaving the outer
+/// ring's colour free to show quota pressure.
 struct RingGauge: View {
     let glyph: String
     let name: String
-    /// One entry per account. Two accounts are drawn as two half rings, left and
-    /// right, because their subscriptions differ and an averaged ring hides that.
-    var segments: [UsageGauge] = []
+    var segments: [UsageGauge?] = []
     let percentage: Double?
     /// What the single ring's colour follows; its percentage when nil.
     var pressure: Double?
@@ -59,27 +90,6 @@ struct RingGauge: View {
 
     private var value: Double { percentage ?? 0 }
 
-    /// One half of a split ring. Both halves fill downward from twelve o'clock, the
-    /// leading one anticlockwise, so they mirror around the divide.
-    @ViewBuilder
-    private func half(_ gauge: UsageGauge, leading: Bool) -> some View {
-        let gap = 0.03
-        let percent = gauge.percentage
-        let fraction = max(0, min(percent, 100)) / 100 * (0.5 - gap * 2)
-        let tint = Palette.meter(gauge.pressure(at: .now))
-        ZStack {
-            Circle()
-                .trim(from: leading ? 0.5 + gap : gap, to: leading ? 1 - gap : 0.5 - gap)
-                .stroke(trackColor, style: StrokeStyle(lineWidth: outerWidth, lineCap: .round))
-            Circle()
-                .trim(from: leading ? 1 - gap - fraction : gap, to: leading ? 1 - gap : gap + fraction)
-                .stroke(tint, style: StrokeStyle(lineWidth: outerWidth, lineCap: .round))
-                .shadow(color: tint.opacity(0.7), radius: 4)
-                .animation(.spring(response: 0.6, dampingFraction: 0.85), value: percent)
-        }
-        .rotationEffect(.degrees(-90))
-    }
-
     private var color: Color { percentage == nil ? Color.white.opacity(0.3) : Palette.meter(pressure ?? value) }
     private var outerWidth: CGFloat { size * 0.085 }
     private var innerWidth: CGFloat { size * 0.055 }
@@ -89,9 +99,8 @@ struct RingGauge: View {
         ZStack {
             if showsBackdrop { Circle().fill(.black.opacity(0.28)) }
 
-            if segments.count == 2 {
-                half(segments[0], leading: true)
-                half(segments[1], leading: false)
+            if !segments.isEmpty {
+                SplitRing(segments: segments, layout: .notch, trackColor: trackColor, lineWidth: outerWidth)
             } else {
                 Circle().stroke(trackColor, lineWidth: outerWidth)
                 Circle()

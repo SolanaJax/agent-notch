@@ -1,58 +1,14 @@
-import Foundation
-
-/// A cube in outline: the hexagon a cube makes seen corner-on, and the three edges
-/// that meet at its near corner. Built from geometry rather than converted from an
-/// SVG. Cursor's own mark is a trademark of Anysphere and is not reproduced here;
-/// this shape stands in for it on the ring and in Settings.
+/// Grok Build desktop mark from https://cursor.com/brand
+/// Normalised for BrandPath. The mark identifies the provider and belongs to its owner.
 public enum CursorGlyph {
-    public static let pathData: String = build()
-
-    private static func build() -> String {
-        typealias Point = (x: Double, y: Double)
-        let centre = 0.5
-        let outer = 0.47
-        let inner = 0.36
-        let halfBar = 0.05
-
-        func vertex(_ degrees: Double, _ radius: Double) -> Point {
-            let angle = degrees * .pi / 180
-            return (centre + radius * cos(angle), centre - radius * sin(angle))
-        }
-        /// Every ring and bar is given the same turning direction, so the non-zero
-        /// rule fills where they overlap and leaves a hole only where the inner ring,
-        /// which turns the other way, cancels the outer one.
-        func clockwise(_ points: [Point]) -> [Point] {
-            var area = 0.0
-            for index in points.indices {
-                let next = points[(index + 1) % points.count]
-                area += points[index].x * next.y - next.x * points[index].y
-            }
-            return area >= 0 ? points : points.reversed()
-        }
-        func polygon(_ points: [Point]) -> String {
-            points.enumerated().map { index, point in
-                (index == 0 ? "M" : "L") + String(format: "%.4f %.4f", point.x, point.y)
-            }.joined(separator: " ") + " Z"
-        }
-
-        let angles: [Double] = [90, 30, -30, -90, -150, 150]
-        var pieces = [
-            polygon(clockwise(angles.map { vertex($0, outer) })),
-            polygon(clockwise(angles.map { vertex($0, inner) }).reversed())
-        ]
-        // The three edges from the near corner: up to both shoulders, down to the foot.
-        for degrees in [30.0, 150.0, 270.0] {
-            let end = vertex(degrees, inner)
-            let length = hypot(end.x - centre, end.y - centre)
-            let normal: Point = (-(end.y - centre) / length * halfBar, (end.x - centre) / length * halfBar)
-            let bar: [Point] = [
-                (centre + normal.x, centre + normal.y),
-                (end.x + normal.x, end.y + normal.y),
-                (end.x - normal.x, end.y - normal.y),
-                (centre - normal.x, centre - normal.y)
-            ]
-            pieces.append(polygon(clockwise(bar)))
-        }
-        return pieces.joined(separator: " ")
-    }
+    public static let pathData =
+        "M0.90848 0.24459 L0.52016 0.0204 C0.50769 0.0132 0.4923 0.0132 0.47983 0.0204 L0.09154 0.24459 " +
+        "C0.08105 0.25064 0.07458 0.26183 0.07458 0.27396 L0.07458 0.72604 " +
+        "C0.07458 0.73815 0.08105 0.74936 0.09154 0.75541 L0.47985 0.9796 " +
+        "C0.49232 0.98681 0.50771 0.98681 0.52018 0.9796 L0.90849 0.75541 " +
+        "C0.91898 0.74936 0.92545 0.73817 0.92545 0.72604 L0.92545 0.27396 " +
+        "C0.92545 0.26185 0.91898 0.25064 0.90849 0.24459 Z M0.88409 0.29208 L0.50922 0.94136 " +
+        "C0.50669 0.94573 0.5 0.94395 0.5 0.93888 L0.5 0.51374 C0.5 0.50524 0.49546 0.49738 0.48809 0.49312 " +
+        "L0.11992 0.28056 C0.11555 0.27802 0.11733 0.27133 0.1224 0.27133 L0.87213 0.27133 " +
+        "C0.88277 0.27133 0.88943 0.28287 0.8841 0.2921 L0.88409 0.2921 Z"
 }

@@ -45,7 +45,7 @@ public enum KnownApps {
         KnownApp(bundleID: "com.microsoft.VSCode", name: "Visual Studio Code", kind: .editor, strategy: .documentAndTitle, urlScheme: "vscode"),
         KnownApp(bundleID: "com.microsoft.VSCodeInsiders", name: "Visual Studio Code Insiders", kind: .editor, strategy: .documentAndTitle, urlScheme: "vscode-insiders"),
         KnownApp(bundleID: "com.vscodium", name: "VSCodium", kind: .editor, strategy: .documentAndTitle),
-        KnownApp(bundleID: "com.todesktop.230313mzl4w4u92", name: "Cursor", kind: .editor, strategy: .documentAndTitle, urlScheme: "cursor"),
+        KnownApp(bundleID: "com.todesktop.230313mzl4w4u92", name: "Grok Build", kind: .editor, strategy: .documentAndTitle, urlScheme: "cursor"),
         KnownApp(bundleID: "com.exafunction.windsurf", name: "Windsurf", kind: .editor, strategy: .documentAndTitle, urlScheme: "windsurf"),
         KnownApp(bundleID: "com.codeium.windsurf", name: "Windsurf", kind: .editor, strategy: .documentAndTitle),
         KnownApp(bundleID: "co.posit.positron", name: "Positron", kind: .editor, strategy: .documentAndTitle),

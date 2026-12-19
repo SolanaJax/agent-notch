@@ -290,22 +290,22 @@ public struct DashboardSnapshot: Sendable {
         live[providerID]?.fetchedAt ?? cachedQuotaFetchedAt[providerID]
     }
 
-    /// Each account's reading for the ring, alphabetical like the card: its session
-    /// window, or for an account metered by spend instead, such as an Enterprise
-    /// seat, its monthly spend. Exactly two accounts drive the split ring; one, or
-    /// three and more, fall back to a single ring of the busiest, because quarter
-    /// arcs cannot be labelled at these sizes.
-    public func headlineSegments(for providerID: String) -> [UsageGauge] {
+    /// The account-wide week takes priority even when a session window is active.
+    /// A model-specific limit can be exhausted while the login still has quota.
+    public func headlineSegments(for providerID: String) -> [UsageGauge?] {
         let quotas = quotaGauges(for: providerID)
         var logins: [String] = []
         for key in quotas.compactMap(\.groupKey) where !logins.contains(key) { logins.append(key) }
-        let readings = logins.compactMap { key in
-            quotas.first { $0.groupKey == key && $0.isSessionWindow } ?? quotas.first { $0.groupKey == key && $0.spend != nil }
+        guard (2...3).contains(logins.count) else { return [] }
+        return logins.map { key in
+            let meters = quotas.filter { $0.groupKey == key }
+            return meters.first { $0.baseID == "quota-seven-day" || $0.baseID == "quota-weekly" }
+                ?? meters.first(where: \.isSessionWindow)
+                ?? meters.first { $0.spend != nil }
         }
-        return readings.count == 2 ? readings : []
     }
 
-    /// What the notch ring shows: the rolling session window, which is the number
+    /// What the single ring shows: the rolling session window, which is the number
     /// that decides whether you can keep working right now. A model-scoped weekly
     /// cap can sit at 100% while the session window is empty, so a worst-of-all
     /// reading was alarming without being actionable. Across accounts the busiest

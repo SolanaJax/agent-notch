@@ -86,11 +86,11 @@ struct MenuBarItemView: View {
     private static let spacing: CGFloat = 2
     private static let sidePadding: CGFloat = 1
 
-    /// The text beside the ring: one percentage, or one number per login when there
-    /// are two, in the same order as the ring's halves.
     static func label(for providerID: String, in snapshot: DashboardSnapshot) -> String {
         let segments = snapshot.headlineSegments(for: providerID)
-        if segments.count == 2 { return "\(Int(segments[0].percentage))/\(Int(segments[1].percentage))" }
+        if !segments.isEmpty {
+            return segments.map { gauge in gauge.map { String(Int($0.percentage)) } ?? "—" }.joined(separator: "/")
+        }
         return snapshot.headlineGauge(for: providerID).map { "\(Int($0.percentage))%" } ?? "—"
     }
 
@@ -134,27 +134,25 @@ struct MenuBarItemView: View {
         .accessibilityLabel("\(plugin.displayName) usage")
     }
 
-    /// Two logins read as two coloured numbers, like the notch; one login as its percentage.
-    private func text(segments: [UsageGauge], gauge: UsageGauge?) -> Text {
-        if segments.count == 2 {
-            let a = segments[0], b = segments[1]
-            return Text("\(Int(a.percentage))").foregroundStyle(Palette.meter(a.pressure(at: .now)))
-                + Text("/").foregroundStyle(label.opacity(0.45))
-                + Text("\(Int(b.percentage))").foregroundStyle(Palette.meter(b.pressure(at: .now)))
+    private func text(segments: [UsageGauge?], gauge: UsageGauge?) -> Text {
+        if let first = segments.first {
+            let muted = label.opacity(0.45)
+            let separator = Text("/").foregroundStyle(muted)
+            return segments.dropFirst().reduce(SplitRing.number(first, unavailable: muted)) {
+                $0 + separator + SplitRing.number($1, unavailable: muted)
+            }
         }
         return Text(gauge.map { "\(Int($0.percentage))%" } ?? "—").foregroundStyle(label)
     }
 }
 
 /// The notch ring redrawn for 16 points in the menu bar. No glow, no backdrop, no
-/// inner ring: at this size those read as smudges. Quota is a thin arc on the ring,
-/// split into two halves when there are two logins, working is a short bright arc
-/// travelling around the same ring, and waiting is a small amber dot at the top
-/// right with the glyph turned amber.
+/// inner ring. At this size those read as smudges. A short bright arc travels
+/// around the quota ring while working. An amber dot and glyph signal waiting.
 private struct MenuBarRing: View {
     let glyph: String
     let name: String
-    var segments: [UsageGauge] = []
+    var segments: [UsageGauge?] = []
     let percentage: Double?
     var pressure: Double?
     let isWorking: Bool
@@ -167,30 +165,10 @@ private struct MenuBarRing: View {
     private var tint: Color { percentage == nil ? label.opacity(0.35) : Palette.meter(pressure ?? value) }
     private var track: Color { label.opacity(0.18) }
 
-    /// One half of a split ring. Both halves fill downward from twelve o'clock, the
-    /// leading one anticlockwise, so they mirror around the divide.
-    @ViewBuilder
-    private func half(_ gauge: UsageGauge, leading: Bool) -> some View {
-        let gap = 0.045
-        let percent = gauge.percentage
-        let fraction = max(0, min(percent, 100)) / 100 * (0.5 - gap * 2)
-        ZStack {
-            Circle()
-                .trim(from: leading ? 0.5 + gap : gap, to: leading ? 1 - gap : 0.5 - gap)
-                .stroke(track, style: StrokeStyle(lineWidth: lineWidth, lineCap: .round))
-            Circle()
-                .trim(from: leading ? 1 - gap - fraction : gap, to: leading ? 1 - gap : gap + fraction)
-                .stroke(Palette.meter(gauge.pressure(at: .now)), style: StrokeStyle(lineWidth: lineWidth, lineCap: .round))
-                .animation(.spring(response: 0.6, dampingFraction: 0.85), value: percent)
-        }
-        .rotationEffect(.degrees(-90))
-    }
-
     var body: some View {
         ZStack {
-            if segments.count == 2 {
-                half(segments[0], leading: true)
-                half(segments[1], leading: false)
+            if !segments.isEmpty {
+                SplitRing(segments: segments, layout: .menuBar, trackColor: track, lineWidth: lineWidth)
             } else {
                 Circle()
                     .stroke(track, lineWidth: lineWidth)

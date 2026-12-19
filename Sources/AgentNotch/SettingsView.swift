@@ -468,7 +468,7 @@ private struct AppearanceTab: View {
             } else {
                 Section("Menu bar") {
                     Toggle("Show the numbers beside each ring", isOn: $settings.settings.notch.menuBarPercentage)
-                    Text("The ring shows the current session window; two logins show as two halves and two numbers. Colour is pressure: green below 50%, yellow to 75%, orange to 90%, red above. Once a tenth of a window has passed, the colour shows where it is heading by its reset at the rate so far, as a spend cap's does for the month.")
+                    Text("With two or three logins, each arc shows weekly usage across all models, or monthly spend for a spend-only login. If there is no weekly limit, the session window is used when available. Colours match the card's usage meters. A single ring shows the session window when available and uses colour to show where usage is heading by reset.")
                         .font(.callout).foregroundStyle(.secondary)
                 }
             }
